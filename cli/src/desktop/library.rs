@@ -363,14 +363,21 @@ fn update(path: &Path, edit: impl FnOnce(&mut Data) -> bool) -> io::Result<Data>
         .mode(0o600)
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(io::Error::from)?;
-    let mut data = read(path)?;
-    if edit(&mut data) {
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut file, &data)?;
-        file.flush()?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-    }
+    let result: io::Result<Data> = (|| {
+        let mut data = read(path)?;
+        if edit(&mut data) {
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer(&mut file, &data)?;
+            file.flush()?;
+            file.as_file().sync_all()?;
+            file.persist(path)?;
+        }
+        Ok(data)
+    })();
+    // Release before dropping the descriptor, which a renderer fork may briefly inherit.
+    let unlocked = lock.unlock();
+    let data = result?;
+    unlocked?;
     Ok(data)
 }
 
