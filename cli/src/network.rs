@@ -1,5 +1,8 @@
+mod blocklist;
+
 use crate::cache::Cache;
 use apollo_engine::MAX_INPUT_BYTES;
+pub(crate) use blocklist::Blocklist;
 use reqwest::{
     Url,
     blocking::Client,
@@ -184,6 +187,7 @@ impl Connection {
 
 pub struct Session {
     mode: Mode,
+    blocklist: Arc<Blocklist>,
     connection: RwLock<Connection>,
     cache: Option<Cache>,
     quota: Mutex<u64>,
@@ -194,7 +198,7 @@ pub struct Session {
 impl Session {
     #[cfg(test)]
     pub fn new(cache: Option<Cache>, quota: u64, memory: u64) -> Result<Self, String> {
-        Self::with_mode(cache, quota, memory, Mode::Loopback)
+        Self::with_mode(cache, quota, memory, Mode::Loopback, Arc::default())
     }
 
     pub fn mode(&self) -> Mode {
@@ -206,9 +210,11 @@ impl Session {
         quota: u64,
         memory: u64,
         mode: Mode,
+        blocklist: Arc<Blocklist>,
     ) -> Result<Self, String> {
         let session = Self {
             mode,
+            blocklist,
             connection: RwLock::new(Connection::new(mode)?),
             cache,
             quota: Mutex::new(quota),
@@ -290,6 +296,7 @@ impl Session {
         };
         for _ in 0..=MAX_REDIRECTS {
             url = self.mode.resolve(origin, url.as_str())?;
+            self.blocklist.check(&url)?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -359,6 +366,7 @@ impl Session {
         let mut url = self.mode.parse(url.as_str())?;
         let start = Instant::now();
         for redirect_count in 0..=MAX_REDIRECTS {
+            self.blocklist.check(&url)?;
             let remaining = TIMEOUT.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 return Err("O tempo de navegação expirou.".into());
@@ -763,6 +771,59 @@ mod tests {
         first.fetch(url, false).unwrap();
         assert_eq!(first.disk_bytes().unwrap(), 0);
         assert_eq!(first.memory_bytes(), 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn blocklist_is_checked_before_cache_and_on_redirects_and_subresources() {
+        use apollo_engine::layout::assets::ResourceKind;
+        let redirect = |path| {
+            format!("HTTP/1.1 302 Found\r\nLocation: {path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .into_bytes()
+        };
+        let (url, server) = local_server(vec![
+            (
+                "/track/pixel",
+                html_response("Cache-Control: public, max-age=120\r\n", "cached"),
+            ),
+            ("/redirect", redirect("/track/pixel")),
+            ("/style", redirect("/track/style.css")),
+            ("/tracker", html_response("", "allowed")),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let cache = || Cache::new(root.path().join("cache"));
+        let tracked = url.join("/track/pixel").unwrap();
+        let initial = Session::new(Some(cache()), 4096, 0).unwrap();
+        assert_eq!(initial.fetch(tracked.clone(), false).unwrap().1, "cached");
+        assert!(initial.disk_bytes().unwrap() > 0);
+        let policy = Arc::new(Blocklist::parse("127.0.0.1/track").unwrap());
+        let session = Session::with_mode(Some(cache()), 4096, 0, Mode::Loopback, policy).unwrap();
+        let blocked = "Requisição bloqueada pela lista local (127.0.0.1).";
+        assert_eq!(session.fetch(tracked.clone(), false).unwrap_err(), blocked);
+        assert_eq!(
+            session
+                .fetch(url.join("/redirect").unwrap(), false)
+                .unwrap_err(),
+            blocked
+        );
+        let css = |target| {
+            session.resource(
+                &url,
+                target,
+                ResourceKind::Css,
+                Instant::now() + TIMEOUT,
+                1024,
+            )
+        };
+        assert_eq!(css(tracked).unwrap_err(), blocked);
+        assert_eq!(css(url.join("/style").unwrap()).unwrap_err(), blocked);
+        assert_eq!(
+            session
+                .fetch(url.join("/tracker").unwrap(), false)
+                .unwrap()
+                .1,
+            "allowed"
+        );
         server.join().unwrap();
     }
 

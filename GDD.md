@@ -93,3 +93,5 @@ Para decisões com impacto duradouro, registro o problema, opções, impacto e e
 A primeira demonstração será a CLI abrindo uma fixture HTML e mostrando tokens, árvore e texto. Ela permite acompanhar cada transformação antes de introduzir CSS, janela ou rede.
 
 A primeira entrega de recursos do Apollo original adiciona favoritos e histórico persistentes por workspace e modo de navegação. A gravação do histórico é opcional e começa desativada. A interface permite abrir e remover endereços, pausar o registro e limpar a lista local.
+
+O primeiro bloqueio de rastreadores usa uma lista local controlada pelo usuário. O processo principal verifica domínios e caminhos antes do cache e da rede, inclusive para subrecursos e redirecionamentos. Regras de caminho permitem bloquear pontos de coleta servidos na mesma origem da página.

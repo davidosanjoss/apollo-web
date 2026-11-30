@@ -1,7 +1,7 @@
 use super::{BAR_HEIGHT, Browser, Fonts, WINDOW_TITLE, library::Library, text};
 use crate::{
     cache::{self, Cache},
-    network::{Mode, Session},
+    network::{Blocklist, Mode, Session},
     resources::{self, Limits, MIB},
     worker::Renderer,
 };
@@ -123,6 +123,7 @@ impl Workspaces {
     ) -> Result<Self, String> {
         let limits = Limits::from_env()?;
         let root = cache::data_root();
+        let blocklist = Arc::new(Blocklist::from_env()?);
         let session = |name| {
             let disk = root.as_ref().map(|root| {
                 let root = if mode == Mode::Public {
@@ -132,7 +133,14 @@ impl Workspaces {
                 };
                 Cache::new(root.join(name))
             });
-            Session::with_mode(disk, limits.cache, limits.memory_cache, mode).map(Arc::new)
+            Session::with_mode(
+                disk,
+                limits.cache,
+                limits.memory_cache,
+                mode,
+                blocklist.clone(),
+            )
+            .map(Arc::new)
         };
         let sessions = [session(DIRECTORY_NAMES[0])?, session(DIRECTORY_NAMES[1])?];
         let group = match (mode, scripting) {

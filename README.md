@@ -103,6 +103,26 @@ A [demonstração de temporizadores](fixtures/javascript-timers.html) usa `setTi
 
 Cada documento aceita até 32 temporizadores de disparo único, com atrasos entre 10 ms e 60 s e callbacks do tipo função. Somente a aba ativa recebe callbacks. Uma aba em segundo plano pode entregar timers vencidos ao voltar a ficar ativa. Recarregar ou hibernar cancela a fila do documento anterior. Cada callback, junto de suas microtarefas, tem o mesmo orçamento de 100 ms dos cliques.
 
+## Bloqueio de rastreadores por lista local
+
+Defina `APOLLO_BLOCKLIST` com o caminho para um arquivo UTF-8 antes de abrir o navegador. A lista vale para todos os workspaces nos modos em rede. Cada linha aceita um domínio ou IP e, opcionalmente, um caminho. Linhas vazias e comentários iniciados por `#` são ignorados.
+
+```text
+# Domínio inteiro e seus subdomínios
+tracker.example
+# /collect e caminhos abaixo, como /collect/pixel
+site.example/collect
+# Regra para teste local, válida em qualquer porta
+127.0.0.1/tracking
+```
+
+```sh
+APOLLO_BLOCKLIST="$PWD/bloqueios.txt" \
+  cargo run --locked -p apollo-cli --features desktop -- window-url http://127.0.0.1:8765/
+```
+
+O navegador verifica a lista antes de consultar o cache ou abrir conexão, inclusive para subrecursos e redirecionamentos. A regra de caminho distingue maiúsculas de minúsculas e ignora os parâmetros de consulta. Reinicie o navegador para aplicar mudanças no arquivo. A lista é fornecida pelo usuário, com até 4096 regras e 256 KiB. O bloqueio acompanha somente as regras configuradas.
+
 ## Favoritos e histórico local
 
 Nos modos `window-url`, `window-js` e `window-web`, cada workspace tem sua própria lista de favoritos e seu próprio histórico. Os dados ficam em `$XDG_DATA_HOME/apollo-web` ou `~/.local/share/apollo-web`, em diretórios separados por modo.
