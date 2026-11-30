@@ -51,7 +51,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "desktop")]
     if args.len() == 1 && args[0] == "check-javascript" {
         worker::Renderer::new(&desktop::font_path()?)?.audit_javascript()?;
-        println!("QuickJS-NG verificado: sandbox, evento de clique e atualização do DOM.");
+        println!("QuickJS-NG verificado: sandbox, clique, timer e atualização do DOM.");
         return Ok(());
     }
     let [mode, path] = args.as_slice() else {

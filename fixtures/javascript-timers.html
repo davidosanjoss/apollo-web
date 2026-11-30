@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <title>Temporizadores no Apollo Web</title>
+  <style>
+    body { background-color: #eef3f8; padding: 20px; }
+    .concluido { color: #146436; }
+  </style>
+</head>
+<body>
+  <h1>Temporizadores JavaScript</h1>
+  <p id="status">Aguardando</p>
+  <button id="cancel" type="button">Cancelar próxima atualização</button>
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      const status = document.getElementById("status");
+      let pending = true;
+      const timer = setTimeout((label) => {
+        pending = false;
+        status.textContent = label;
+        status.className = "concluido";
+      }, 1200, "Temporizador concluído");
+      document.getElementById("cancel").addEventListener("click", () => {
+        if (!pending) return;
+        pending = false;
+        clearTimeout(timer);
+        status.textContent = "Temporizador cancelado";
+        status.className = "";
+      });
+    });
+  </script>
+</body>
+</html>

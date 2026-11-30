@@ -1,3 +1,5 @@
+mod timers;
+
 use apollo_engine::{Node, layout::forms::valid_script_id};
 use rquickjs::{Context, Function, Persistent, Runtime};
 use std::{
@@ -7,6 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use timers::Timers;
 
 const MAX_IDS: usize = 256;
 const MAX_SCRIPT_BYTES: usize = 64 * 1024;
@@ -31,6 +34,7 @@ pub struct DocumentScripts {
     runtime: Runtime,
     deadline: Arc<Mutex<Instant>>,
     entries: Rc<RefCell<HashMap<String, Entry>>>,
+    timers: Rc<RefCell<Timers>>,
 }
 
 impl DocumentScripts {
@@ -44,6 +48,7 @@ impl DocumentScripts {
             return Err("Scripts JavaScript acima do limite.".into());
         }
         let entries = Rc::new(RefCell::new(entries));
+        let timers = Rc::new(RefCell::new(Timers::default()));
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
         runtime.set_memory_limit(32 * 1024 * 1024);
         runtime.set_max_stack_size(512 * 1024);
@@ -59,6 +64,8 @@ impl DocumentScripts {
             .with(|ctx| -> rquickjs::Result<_> {
                 let read = entries.clone();
                 let write = entries.clone();
+                let schedule = timers.clone();
+                let cancel = timers.clone();
                 let adapter: Function = ctx.eval(ADAPTER)?;
                 let dispatch: Function = adapter.call((
                     Function::new(ctx.clone(), move |id: String, property: String| {
@@ -88,6 +95,10 @@ impl DocumentScripts {
                             }
                         },
                     )?,
+                    Function::new(ctx.clone(), move |delay: u32| {
+                        schedule.borrow_mut().schedule(delay, Instant::now())
+                    })?,
+                    Function::new(ctx.clone(), move |id: u32| cancel.borrow_mut().cancel(id))?,
                 ))?;
                 Ok(Persistent::save(&ctx, dispatch))
             })
@@ -98,6 +109,7 @@ impl DocumentScripts {
             runtime,
             deadline,
             entries,
+            timers,
         };
         for script in scripts {
             session.check_deadline()?;
@@ -123,8 +135,28 @@ impl DocumentScripts {
         {
             return Err("Botão JavaScript indisponível.".into());
         }
+        self.run_event(nodes, "click", id)
+    }
+
+    pub fn timer_delay_ms(&self) -> Option<u32> {
+        self.timers.borrow().delay_ms(Instant::now())
+    }
+
+    pub fn run_timer(&self, nodes: &mut [Node]) -> Result<(), String> {
+        self.run_due_timer(nodes, Instant::now())
+    }
+
+    fn run_due_timer(&self, nodes: &mut [Node], now: Instant) -> Result<(), String> {
+        let due = self.timers.borrow_mut().take_due(now);
+        if let Some(id) = due {
+            self.run_event(nodes, "timer", &id.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn run_event(&self, nodes: &mut [Node], kind: &str, argument: &str) -> Result<(), String> {
         *self.deadline.lock().map_err(|error| error.to_string())? = Instant::now() + DEADLINE;
-        self.dispatch_event("click", id)?;
+        self.dispatch_event(kind, argument)?;
         self.drain_jobs()?;
         self.commit(nodes);
         Ok(())
@@ -291,6 +323,56 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use apollo_engine::{parse, render_text};
+
+    #[test]
+    fn timeout_runs_once_with_arguments_and_drains_its_microtasks() {
+        let mut nodes = parse(
+            r#"
+            <p id=result>aguardando</p>
+            <script>
+              const target = document.getElementById("result");
+              const canceled = setTimeout(() => { target.textContent = "incorreto"; }, 50);
+              clearTimeout(canceled);
+              setTimeout((increment) => Promise.resolve().then(() => {
+                target.textContent += increment;
+              }), 1000, "-pronto");
+            </script>
+        "#,
+        )
+        .unwrap();
+        let session = DocumentScripts::start(&mut nodes).unwrap();
+        assert_eq!(render_text(&nodes), "aguardando");
+        assert!(session.timer_delay_ms().is_some());
+        let future = Instant::now() + Duration::from_secs(2);
+        session.run_due_timer(&mut nodes, future).unwrap();
+        assert_eq!(render_text(&nodes), "aguardando-pronto");
+        session.run_due_timer(&mut nodes, future).unwrap();
+        assert!(session.timer_delay_ms().is_none());
+        assert_eq!(render_text(&nodes), "aguardando-pronto");
+    }
+
+    #[test]
+    fn broken_timer_preserves_the_previous_dom() {
+        let mut nodes = parse(
+            r#"
+            <p id=result>preservado</p>
+            <script>
+              setTimeout(() => {
+                document.getElementById("result").textContent = "parcial";
+                throw Error("falha");
+              }, 10);
+            </script>
+        "#,
+        )
+        .unwrap();
+        let session = DocumentScripts::start(&mut nodes).unwrap();
+        assert!(
+            session
+                .run_due_timer(&mut nodes, Instant::now() + Duration::from_secs(1))
+                .is_err()
+        );
+        assert_eq!(render_text(&nodes), "preservado");
+    }
 
     #[test]
     fn inline_script_microtasks_run_before_the_next_script_and_ready_event() {

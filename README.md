@@ -93,7 +93,11 @@ cargo run --locked -p apollo-cli --features desktop -- window-js http://127.0.0.
 
 O QuickJS-NG roda em um renderizador isolado que mantém um contexto por documento aberto. A ponte oferece `document.getElementById`, `textContent`, `className`, `DOMContentLoaded`, `document.readyState` e listeners de clique. Use `<button type="button" id="...">` para receber cliques. Microtarefas de `Promise` são processadas após cada script inline e evento. Texto e classes são aplicados ao DOM Rust antes da pintura quando o trabalho termina dentro dos limites. O runtime tem 32 MiB de heap, pilha de 512 KiB e orçamento de 100 ms por execução inicial ou clique. O sistema mantém o limite acumulado de 2 s de CPU por processo isolado.
 
-Cada clique é entregue uma vez ao contexto existente. Redimensionar recalcula o layout com o DOM atual. Recarregar, navegar, fechar ou hibernar encerra o contexto daquele documento. Uma falha de script preserva o último DOM válido e requer `F5` para retomar os eventos JavaScript. Scripts externos, módulos, temporizadores, APIs de rede, armazenamento e JavaScript em páginas públicas ficam fora deste modo.
+Cada clique é entregue uma vez ao contexto existente. Redimensionar recalcula o layout com o DOM atual. Recarregar, navegar, fechar ou hibernar encerra o contexto daquele documento. Uma falha de script preserva o último DOM válido e requer `F5` para retomar os eventos JavaScript. Scripts externos, módulos, APIs de rede, armazenamento e JavaScript em páginas públicas ficam fora deste modo.
+
+A [demonstração de temporizadores](fixtures/javascript-timers.html) usa `setTimeout` e `clearTimeout`. Abra-a com `window-js http://127.0.0.1:8765/javascript-timers.html`. A mensagem muda de cor quando o callback dispara. O botão cancela a atualização pendente.
+
+Cada documento aceita até 32 temporizadores de disparo único, com atrasos entre 10 ms e 60 s e callbacks do tipo função. Somente a aba ativa recebe callbacks. Uma aba em segundo plano pode entregar timers vencidos ao voltar a ficar ativa. Recarregar ou hibernar cancela a fila do documento anterior. Cada callback, junto de suas microtarefas, tem o mesmo orçamento de 100 ms dos cliques.
 
 ## Workspaces e limites de recursos
 

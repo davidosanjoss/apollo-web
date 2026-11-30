@@ -4,7 +4,7 @@ mod workspaces;
 use crate::{
     network,
     subresources::{self, RenderInput},
-    worker::{LiveRenderer, Renderer},
+    worker::{LiveRenderer, Renderer, Update},
 };
 use address::AddressBar;
 use apollo_engine::{
@@ -25,6 +25,7 @@ use sdl2::{
 use std::{
     collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use workspaces::{Tab, Workspaces};
 
@@ -82,7 +83,7 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
     tabs[0].activate(width as i32);
     let mut active = 0;
     let mut redraw = true;
-    let mut last_sample = std::time::Instant::now();
+    let mut last_sample = Instant::now();
     loop {
         let (width, height) = canvas.output_size()?;
         let viewport = (height as i32 - BAR_HEIGHT).max(1);
@@ -94,7 +95,7 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
             && (changed || last_sample.elapsed().as_secs() >= 1)
         {
             changed |= workspaces.enforce(&mut tabs, active);
-            last_sample = std::time::Instant::now();
+            last_sample = Instant::now();
         }
         redraw |= changed;
         if redraw {
@@ -125,12 +126,16 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         }
 
         let event = if workspaces.is_some() {
-            let interval = if tabs.iter().any(|tab| tab.browser.pending()) {
+            let mut interval = if tabs.iter().any(|tab| tab.browser.pending()) {
                 33
             } else {
                 250
             };
+            if let Some(remaining) = tabs[active].browser.timer_wait() {
+                interval = interval.min(remaining);
+            }
             let Some(event) = events.wait_event_timeout(interval) else {
+                redraw |= tabs[active].browser.run_timer(width as i32);
                 continue;
             };
             event
@@ -330,6 +335,7 @@ impl Browser {
                 session,
                 scripting: false,
                 live: None,
+                timer_due: None,
                 html: None,
                 history: Vec::new(),
                 future: Vec::new(),
@@ -367,7 +373,7 @@ impl Browser {
                     remote.url.clone(),
                     Some(html.clone()),
                     remote.live.clone(),
-                    None,
+                    Update::Layout,
                 );
             }
             true
@@ -393,13 +399,20 @@ impl Browser {
         match result {
             Ok(result) => {
                 if matches!(job.action, Action::Script) && result.page.javascript_failed {
+                    remote.timer_due = None;
                     self.message = Some(
-                        "Clique JavaScript interrompido. Use F5 para reiniciar a página.".into(),
+                        "Evento JavaScript interrompido. Use F5 para reiniciar a página.".into(),
                     );
                     return true;
                 }
                 if job.width != remote.width {
-                    remote.start_job(job.action, result.url, Some(result.html), result.live, None);
+                    remote.start_job(
+                        job.action,
+                        result.url,
+                        Some(result.html),
+                        result.live,
+                        Update::Layout,
+                    );
                     return true;
                 }
                 match job.action {
@@ -425,6 +438,10 @@ impl Browser {
                 remote.url = result.url;
                 remote.html = Some(result.html);
                 remote.live = result.live;
+                remote.timer_due = result
+                    .page
+                    .javascript_timer_ms
+                    .map(|ms| Instant::now() + Duration::from_millis(u64::from(ms)));
                 *page = result.page;
                 self.message = page
                     .javascript_failed
@@ -436,6 +453,7 @@ impl Browser {
             Err(error) => {
                 if remote.scripting && matches!(job.action, Action::Script | Action::Resize) {
                     remote.live = None;
+                    remote.timer_due = None;
                     self.message = Some(format!("{error} Use F5 para reiniciar."));
                 } else {
                     self.message = Some(error);
@@ -494,9 +512,44 @@ impl Browser {
             remote.url.clone(),
             Some(input),
             Some(live),
-            Some(id.to_owned()),
+            Update::Click(id.to_owned()),
         );
         Ok(())
+    }
+
+    fn timer_wait(&self) -> Option<u32> {
+        let remote = self.remote.as_ref()?;
+        if remote.job.is_some() {
+            return None;
+        }
+        let due = remote.timer_due?;
+        Some(
+            due.saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000) as u32,
+        )
+    }
+
+    fn run_timer(&mut self, width: i32) -> bool {
+        let Some(remote) = &mut self.remote else {
+            return false;
+        };
+        if remote.job.is_some() || remote.timer_due.is_none_or(|due| due > Instant::now()) {
+            return false;
+        }
+        remote.timer_due = None;
+        let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone()) else {
+            return false;
+        };
+        remote.width = width;
+        remote.start_job(
+            Action::Script,
+            remote.url.clone(),
+            Some(input),
+            Some(live),
+            Update::Timer,
+        );
+        true
     }
 
     fn submit_form(&mut self, page: &Page, index: usize, width: i32) -> Result<(), String> {
@@ -696,6 +749,7 @@ struct Remote {
     session: std::sync::Arc<network::Session>,
     scripting: bool,
     live: Option<LiveSession>,
+    timer_due: Option<Instant>,
     html: Option<std::sync::Arc<RenderInput>>,
     history: Vec<(reqwest::Url, i32)>,
     future: Vec<(reqwest::Url, i32)>,
@@ -736,7 +790,7 @@ impl Remote {
         url: reqwest::Url,
         html: Option<std::sync::Arc<RenderInput>>,
     ) {
-        self.start_job(action, url, html, None, None);
+        self.start_job(action, url, html, None, Update::Layout);
     }
 
     fn start_job(
@@ -745,7 +799,7 @@ impl Remote {
         url: reqwest::Url,
         html: Option<std::sync::Arc<RenderInput>>,
         live: Option<LiveSession>,
-        click: Option<String>,
+        update: Update,
     ) {
         let renderer = self.renderer.clone();
         let session = self.session.clone();
@@ -765,7 +819,7 @@ impl Remote {
                     }
                 };
                 let (live, page) = if let Some(live) = live {
-                    let page = live.draw(width, click)?;
+                    let page = live.draw(width, update)?;
                     (Some(live), page)
                 } else if scripting {
                     let (worker, page) = renderer.open_javascript(html.clone(), width)?;

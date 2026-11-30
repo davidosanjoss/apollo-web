@@ -1,6 +1,6 @@
 //! The document renderer communicates over bounded stdin and stdout messages.
 mod live;
-pub use live::{LiveRenderer, run as run_live};
+pub use live::{LiveRenderer, Update, run as run_live};
 
 use crate::subresources::{self, Fetched, RenderInput};
 use apollo_engine::{
@@ -91,9 +91,9 @@ impl Renderer {
             thread::spawn(move || renderer.open_javascript(std::sync::Arc::new(input), 500))
                 .join()
                 .map_err(|_| "Falha na tarefa de abertura JavaScript.")??;
-        let click = worker.draw(500, Some("counter".into()))?;
-        let resize = worker.draw(320, None)?;
-        let next = worker.draw(320, Some("counter".into()))?;
+        let click = worker.draw(500, Update::Click("counter".into()))?;
+        let resize = worker.draw(320, Update::Layout)?;
+        let next = worker.draw(320, Update::Click("counter".into()))?;
         for (page, expected) in [
             (&first, "Cliques-0"),
             (&click, "Cliques-1"),
@@ -105,6 +105,22 @@ impl Renderer {
             }) {
                 return Err("O renderizador isolado não confirmou estado JavaScript persistente.".into());
             }
+        }
+        let input = RenderInput::new(
+            "<p id='test'>Espera</p><script>setTimeout(() => { document.getElementById('test').textContent = 'Tempo-ok'; }, 10);</script>".into(),
+        );
+        let (worker, first) = self.open_javascript(std::sync::Arc::new(input), 500)?;
+        let delay = first
+            .javascript_timer_ms
+            .ok_or("O timer não foi agendado.")?;
+        thread::sleep(Duration::from_millis(u64::from(delay) + 5));
+        let settled = worker.draw(500, Update::Timer)?;
+        if settled.javascript_failed || settled.javascript_timer_ms.is_some()
+            || !settled.commands.iter().any(|command| {
+                matches!(command, apollo_engine::layout::Paint::Text { value, .. } if value == "Tempo-ok")
+            })
+        {
+            return Err("O renderizador isolado não confirmou o timer JavaScript.".into());
         }
         Ok(())
     }

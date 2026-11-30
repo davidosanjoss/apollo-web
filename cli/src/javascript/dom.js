@@ -1,9 +1,10 @@
-((read, write) => {
+((read, write, schedule, cancel) => {
     "use strict";
     const elements = new Map();
     const listeners = new Map();
     const readyListeners = new Set();
     let readyState = "loading";
+    const timeouts = new Map();
     const document = Object.freeze({
         get readyState() { return readyState; },
         getElementById(value) {
@@ -39,7 +40,26 @@
         },
     });
     Object.defineProperty(globalThis, "document", { value: document });
+    globalThis.setTimeout = (callback, delay = 0, ...args) => {
+        if (typeof callback !== "function") throw new TypeError("Callback de timer inválido.");
+        const ms = Math.trunc(Math.max(0, Math.min(60000, Number(delay) || 0)));
+        const id = schedule(ms);
+        if (id === 0) throw new RangeError("Limite de timers ativos.");
+        timeouts.set(id, { callback, args });
+        return id;
+    };
+    globalThis.clearTimeout = (value) => {
+        const id = Number(value);
+        if (timeouts.delete(id)) cancel(id);
+    };
     return (type, id) => {
+        if (type === "timer") {
+            const key = Number(id);
+            const task = timeouts.get(key);
+            timeouts.delete(key);
+            if (task) Reflect.apply(task.callback, globalThis, task.args);
+            return;
+        }
         if (type === "DOMContentLoaded") {
             if (readyState !== "loading") return;
             readyState = "interactive";

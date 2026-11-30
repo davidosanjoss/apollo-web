@@ -18,6 +18,13 @@ enum Request<T> {
     Open { input: T, width: i32 },
     Draw { width: i32 },
     Click { id: String, width: i32 },
+    Timer { width: i32 },
+}
+
+pub enum Update {
+    Layout,
+    Click(String),
+    Timer,
 }
 
 pub struct LiveRenderer {
@@ -27,7 +34,7 @@ pub struct LiveRenderer {
 
 struct Draw {
     width: i32,
-    click: Option<String>,
+    update: Update,
     reply: mpsc::SyncSender<Result<Page, String>>,
 }
 
@@ -67,12 +74,13 @@ impl Renderer {
                 return;
             }
             while let Ok(draw) = draws.recv() {
-                let request = match draw.click {
-                    Some(id) => Request::Click {
+                let request = match draw.update {
+                    Update::Click(id) => Request::Click {
                         id,
                         width: draw.width,
                     },
-                    None => Request::Draw { width: draw.width },
+                    Update::Layout => Request::Draw { width: draw.width },
+                    Update::Timer => Request::Timer { width: draw.width },
                 };
                 let page = worker.exchange(request);
                 let failed = page.is_err();
@@ -93,14 +101,14 @@ impl Renderer {
 }
 
 impl LiveRenderer {
-    pub fn draw(&self, width: i32, click: Option<String>) -> Result<Page, String> {
+    pub fn draw(&self, width: i32, update: Update) -> Result<Page, String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
             .as_ref()
             .expect("live renderer handle")
             .send(Draw {
                 width,
-                click,
+                update,
                 reply,
             })
             .map_err(|_| "O renderizador JavaScript encerrou.")?;
@@ -232,6 +240,7 @@ pub fn run() -> Result<(), String> {
             super::super::desktop::render_worker(&nodes, assets.clone(), width.clamp(1, 8192))?;
         page.javascript_failed = scripts.is_none();
         page.javascript_bytes = scripts.as_ref().map_or(0, DocumentScripts::heap_bytes);
+        page.javascript_timer_ms = scripts.as_ref().and_then(DocumentScripts::timer_delay_ms);
         write_frame(&mut output, &page, MAX_REPLY).map_err(|error| error.to_string())?;
         match read(&mut input)? {
             Some(Request::Draw { width: next }) => width = next,
@@ -241,6 +250,14 @@ pub fn run() -> Result<(), String> {
                     && runtime.click(&mut nodes, &id).is_err()
                 {
                     // Runtime state may be partially changed even though the DOM wasn't committed.
+                    scripts = None;
+                }
+            }
+            Some(Request::Timer { width: next }) => {
+                width = next;
+                if let Some(runtime) = &scripts
+                    && runtime.run_timer(&mut nodes).is_err()
+                {
                     scripts = None;
                 }
             }

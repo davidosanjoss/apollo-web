@@ -92,6 +92,7 @@ impl Tab {
         if let Some(remote) = &mut self.browser.remote {
             remote.html = None;
             remote.live = None;
+            remote.timer_due = None;
         }
         self.sleeping = true;
         self.estimate = 0;

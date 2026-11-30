@@ -12,6 +12,8 @@ use assets::{MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES};
 use crate::{Node, html_space};
 use css::{Display, Element, Style, Stylesheet};
 
+pub const MAX_SCRIPT_TIMER_DELAY_MS: u32 = 60_000;
+
 const MAX_LAYOUT_EXTENT: i32 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +62,7 @@ pub struct Page {
     pub controls: Vec<Control>,
     pub javascript_failed: bool,
     pub javascript_bytes: u64,
+    pub javascript_timer_ms: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -106,6 +109,9 @@ impl Page {
     pub fn validate(&self) -> bool {
         (0..=MAX_LAYOUT_EXTENT).contains(&self.height)
             && self.javascript_bytes <= 32 * 1024 * 1024
+            && self
+                .javascript_timer_ms
+                .is_none_or(|delay| !self.javascript_failed && delay <= MAX_SCRIPT_TIMER_DELAY_MS)
             && self.forms.len() <= MAX_CONTROLS
             && self.forms.iter().all(|form| form.action.len() <= 8192)
             && self.controls.len() <= MAX_CONTROLS
@@ -261,6 +267,7 @@ pub fn layout_with_assets(
             controls: Vec::new(),
             javascript_failed: false,
             javascript_bytes: 0,
+            javascript_timer_ms: None,
         },
         sheet: &sheet,
         image_keys: &assets.image_keys,
