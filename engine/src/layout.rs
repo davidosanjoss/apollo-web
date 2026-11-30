@@ -31,6 +31,25 @@ pub struct Rect {
     pub height: i32,
 }
 
+/// Generic font families. Page fonts map to the closest one installed;
+/// web fonts are not downloaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Family {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+/// What text measurement needs besides the size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Face {
+    pub bold: bool,
+    pub italic: bool,
+    pub family: Family,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Paint {
@@ -54,6 +73,10 @@ pub enum Paint {
         underline: bool,
         #[cfg_attr(feature = "serde", serde(default))]
         bold: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        italic: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        family: Family,
     },
 }
 
@@ -262,7 +285,7 @@ pub fn layout_with_assets(
     nodes: &[Node],
     assets: Assets,
     width: i32,
-    measure: impl FnMut(&str, u16, bool) -> i32,
+    measure: impl FnMut(&str, u16, Face) -> i32,
 ) -> Page {
     let sheet =
         Stylesheet::from_document(nodes, &assets.styles, &assets.hidden, width.clamp(1, 8192));
@@ -358,7 +381,7 @@ struct Container {
     height: Option<i32>,
 }
 
-impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
+impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
     fn finish_line(&mut self, line: &mut Line) {
         if let Some(first) = line.first
             && line.align != Align::Left
@@ -1214,7 +1237,7 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
                     if sample.is_empty() {
                         0
                     } else {
-                        (self.measure)(&sample, style.size, style.bold).clamp(0, 8192)
+                        (self.measure)(&sample, style.size, style.face()).clamp(0, 8192)
                     }
                 })
                 .max()
@@ -1388,9 +1411,9 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
         } else {
             word
         };
-        let width = (self.measure)(word, style.size, style.bold).clamp(0, i32::MAX / 4);
+        let width = (self.measure)(word, style.size, style.face()).clamp(0, i32::MAX / 4);
         let mut gap = if line.pending_space && line.x > line.left {
-            (self.measure)(" ", style.size, style.bold).clamp(0, i32::MAX / 4)
+            (self.measure)(" ", style.size, style.face()).clamp(0, i32::MAX / 4)
         } else {
             0
         };
@@ -1423,6 +1446,8 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
             link,
             underline: style.underline.unwrap_or(link.is_some()),
             bold: style.bold,
+            italic: style.italic,
+            family: style.family,
         });
     }
 }
@@ -1821,6 +1846,8 @@ mod tests {
                     link: None,
                     underline: false,
                     bold: false,
+                    italic: false,
+                    family: Family::Sans,
                 },
             ]
         );
@@ -1874,6 +1901,8 @@ mod tests {
                     link: Some(0),
                     underline: true,
                     bold: false,
+                    italic: false,
+                    family: Family::Sans,
                 },
                 Paint::Text {
                     bounds: Rect {
@@ -1888,6 +1917,8 @@ mod tests {
                     link: Some(0),
                     underline: true,
                     bold: false,
+                    italic: false,
+                    family: Family::Sans,
                 },
             ]
         );

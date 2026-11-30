@@ -547,7 +547,12 @@ mod tests {
     #[test]
     fn pressure_releases_oldest_background_tab_and_resumption_restores_scroll() {
         let url = Mode::Loopback.parse("http://127.0.0.1:8080/").unwrap();
-        let renderer = Arc::new(Renderer::new(&std::env::current_exe().unwrap()).unwrap());
+        let renderer = Arc::new(
+            Renderer::new(&super::super::FontPaths::sans_only(
+                std::env::current_exe().unwrap(),
+            ))
+            .unwrap(),
+        );
         let make_session = || Arc::new(Session::new(None, 0, 0).unwrap());
         let workspaces = Workspaces {
             home: url.clone(),

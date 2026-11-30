@@ -1,4 +1,4 @@
-use super::Color;
+use super::{Color, Face, Family};
 use crate::{Node, html_space, is_block};
 use std::collections::HashMap;
 
@@ -10,7 +10,7 @@ use selector::{Key, Selector};
 
 /// Selectors kept after parsing; large news portals ship a few thousand.
 const MAX_RULES: usize = 8192;
-const PROPERTY_COUNT: usize = 47;
+const PROPERTY_COUNT: usize = 49;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -138,6 +138,18 @@ pub(super) struct Style {
     /// `overflow: hidden`. Rows that clip are carousels: their items keep
     /// their size and those past the edge are not drawn.
     pub(super) clip: bool,
+    pub(super) italic: bool,
+    pub(super) family: Family,
+}
+
+impl Style {
+    pub(super) fn face(&self) -> Face {
+        Face {
+            bold: self.bold,
+            italic: self.italic,
+            family: self.family,
+        }
+    }
 }
 
 impl Default for Style {
@@ -175,6 +187,8 @@ impl Default for Style {
             grid_row: Placement::default(),
             grid_area: 0,
             clip: false,
+            italic: false,
+            family: Family::Sans,
         }
     }
 }
@@ -213,6 +227,8 @@ enum Property {
     GridRow(Placement),
     GridArea(u32),
     Clip(bool),
+    Italic(bool),
+    Family(Family),
 }
 
 impl Property {
@@ -250,6 +266,8 @@ impl Property {
             Self::GridRow(_) => 44,
             Self::GridArea(_) => 45,
             Self::Clip(_) => 46,
+            Self::Italic(_) => 47,
+            Self::Family(_) => 48,
         }
     }
 
@@ -287,6 +305,8 @@ impl Property {
             Self::GridRow(value) => style.grid_row = value,
             Self::GridArea(value) => style.grid_area = value,
             Self::Clip(value) => style.clip = value,
+            Self::Italic(value) => style.italic = value,
+            Self::Family(value) => style.family = value,
         }
     }
 }
@@ -391,6 +411,8 @@ impl Stylesheet {
             bold: inherited.bold,
             align: inherited.align,
             line_height: inherited.line_height,
+            italic: inherited.italic,
+            family: inherited.family,
             ..Style::default()
         };
         if is_block(name) || matches!(name, "html" | "body" | "pre" | "nav" | "aside") {
@@ -411,6 +433,8 @@ impl Stylesheet {
             }
             "h3" | "h4" | "h5" | "h6" | "b" | "strong" | "th" => style.bold = true,
             "center" => style.align = Align::Center,
+            "em" | "i" | "cite" | "var" | "dfn" | "address" => style.italic = true,
+            "code" | "kbd" | "samp" | "tt" | "pre" => style.family = Family::Mono,
             "a" if attr(attrs, "href").is_some() => style.color = Color(26, 81, 167),
             _ => {}
         }
@@ -836,12 +860,35 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
             "normal" | "lighter" => false,
             _ => value.parse::<u16>().ok()? >= 600,
         }),
-        "font"
-            if value
-                .split_ascii_whitespace()
-                .any(|part| matches!(part, "bold" | "bolder" | "600" | "700" | "800" | "900")) =>
-        {
-            Property::Bold(true)
+        "font-style" => Property::Italic(matches!(
+            value.split_ascii_whitespace().next()?,
+            "italic" | "oblique"
+        )),
+        "font-family" => Property::Family(family(value)?),
+        "font" => {
+            // `[style] [weight] size[/line-height] family`
+            let words: Vec<&str> = value.split_ascii_whitespace().collect();
+            let bold = words
+                .iter()
+                .any(|part| matches!(*part, "bold" | "bolder" | "600" | "700" | "800" | "900"));
+            let italic = words
+                .iter()
+                .any(|part| matches!(*part, "italic" | "oblique"));
+            let size = words.iter().position(|part| {
+                part.split('/')
+                    .next()
+                    .and_then(|size| font_size(size, viewport))
+                    .is_some()
+            });
+            // Without a size the shorthand is invalid, or a system font keyword.
+            let size = size?;
+            let face = family(&words[size + 1..].join(" "));
+            return Some([
+                Some(Property::Bold(bold)),
+                Some(Property::Italic(italic)),
+                font_size(words[size].split('/').next()?, viewport).map(Property::Size),
+                face.map(Property::Family),
+            ]);
         }
         "text-align" => Property::Align(match value {
             "center" | "-webkit-center" => Align::Center,
@@ -958,6 +1005,33 @@ fn margin(value: &str, viewport: i32) -> Option<Option<i32>> {
         // Negative margins are not supported; clamp them to zero.
         length(value, viewport, 16).map(|number| Some(number.clamp(0, 256)))
     }
+}
+
+/// The first family in a `font-family` list that maps to an installed
+/// generic face. Web fonts are skipped in favor of their fallbacks.
+fn family(value: &str) -> Option<Family> {
+    value.split(',').find_map(|name| {
+        let name = name.trim().trim_matches(['"', '\'']).trim();
+        Some(match name {
+            "serif" | "georgia" | "times" | "times new roman" | "cambria" | "garamond"
+            | "palatino" | "book antiqua" | "baskerville" | "merriweather" | "lora"
+            | "playfair display" | "pt serif" | "noto serif" | "source serif pro"
+            | "libre baskerville" | "dejavu serif" | "liberation serif" | "fraunces" => {
+                Family::Serif
+            }
+            "monospace" | "courier" | "courier new" | "consolas" | "menlo" | "monaco"
+            | "source code pro" | "fira code" | "fira mono" | "jetbrains mono" | "roboto mono"
+            | "dejavu sans mono" | "liberation mono" | "sfmono-regular" | "ui-monospace" => {
+                Family::Mono
+            }
+            "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" | "arial"
+            | "helvetica" | "helvetica neue" | "verdana" | "tahoma" | "segoe ui" | "roboto"
+            | "open sans" | "opensans" | "lato" | "montserrat" | "inter" | "noto sans"
+            | "source sans pro" | "ubuntu" | "dejavu sans" | "liberation sans" => Family::Sans,
+            _ if name.starts_with("times") => Family::Serif,
+            _ => return None,
+        })
+    })
 }
 
 /// `top`, `left` and friends: `auto`, a length that may be negative, or a
@@ -1253,6 +1327,25 @@ mod tests {
         assert_eq!(c.background, None);
         assert_eq!(c.size, 24);
         assert_eq!(c.width.map(|width| width.resolve(0)), Some(400));
+    }
+
+    #[test]
+    fn font_families_map_to_installed_faces_and_italic_inherits() {
+        let sheet = sheet(
+            ".a{font-family:OGloboTitleFont, Georgia, serif}.b{font:italic 700 14px/1.2 'Fira Code', monospace}\
+             .c{font-family:SomeWebFont}",
+            900,
+        );
+        assert!(style(&sheet, "p", "a").family == Family::Serif);
+        let b = style(&sheet, "p", "b");
+        assert!(b.family == Family::Mono && b.italic && b.bold && b.size == 14);
+        assert!(style(&sheet, "p", "c").family == Family::Sans);
+        let em = Element {
+            name: "em",
+            attrs: &[],
+            first_child: false,
+        };
+        assert!(sheet.style(em, &[], Style::default()).italic);
     }
 
     #[test]

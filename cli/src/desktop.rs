@@ -11,7 +11,10 @@ use crate::{
 use address::{AddressBar, Navigation};
 use apollo_engine::{
     Node,
-    layout::{Color, Focus, Page, Paint, assets::Assets, forms::ControlKind, layout_with_assets},
+    layout::{
+        Color, Face, Family, Focus, Page, Paint, assets::Assets, forms::ControlKind,
+        layout_with_assets,
+    },
     parse,
 };
 use sdl2::{
@@ -40,7 +43,7 @@ pub fn run(path: &Path) -> Result<(), String> {
 
 pub fn run_url(address: &str, mode: network::Mode, scripting: bool) -> Result<(), String> {
     let url = mode.parse(address)?;
-    let renderer = Renderer::new(&font_path()?)?;
+    let renderer = Renderer::new(&FontPaths::system()?)?;
     if scripting && mode == network::Mode::Loopback {
         renderer.audit_javascript()?;
     } else if mode == network::Mode::Public {
@@ -60,11 +63,7 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
     let ttf = sdl2::ttf::init().map_err(|error| error.to_string())?;
-    let mut fonts = Fonts {
-        context: &ttf,
-        path: font_path()?,
-        loaded: HashMap::new(),
-    };
+    let mut fonts = Fonts::new(&ttf, FontPaths::system()?);
     let mut window = video
         .window(WINDOW_TITLE, 900, 650)
         .position_centered()
@@ -929,11 +928,7 @@ impl Remote {
 
 pub(super) fn render_worker(nodes: &[Node], assets: Assets, width: i32) -> Result<Page, String> {
     let ttf = sdl2::ttf::init().map_err(|error| error.to_string())?;
-    let mut fonts = Fonts {
-        context: &ttf,
-        path: PathBuf::from("/font.ttf"),
-        loaded: HashMap::new(),
-    };
+    let mut fonts = Fonts::new(&ttf, FontPaths::sandbox());
     layout_with_fonts(nodes, assets, &mut fonts, width)
 }
 
@@ -944,8 +939,8 @@ fn layout_with_fonts(
     width: i32,
 ) -> Result<Page, String> {
     let mut error = None;
-    let page = layout_with_assets(nodes, assets, width, |word, size, bold| {
-        match fonts.styled(size, bold).and_then(|font| {
+    let page = layout_with_assets(nodes, assets, width, |word, size, face| {
+        match fonts.styled(size, face).and_then(|font| {
             font.size_of(word)
                 .map(|(width, _)| width as i32)
                 .map_err(|error| error.to_string())
@@ -975,28 +970,103 @@ fn document(path: &Path) -> Result<Vec<Node>, String> {
 
 struct Fonts<'a> {
     context: &'a Sdl2TtfContext,
-    path: PathBuf,
-    loaded: HashMap<(u16, bool), Font<'a, 'static>>,
+    paths: FontPaths,
+    loaded: HashMap<(u16, Face), Font<'a, 'static>>,
 }
 
 impl<'a> Fonts<'a> {
-    fn get(&mut self, size: u16) -> Result<&Font<'a, 'static>, String> {
-        self.styled(size, false)
+    fn new(context: &'a Sdl2TtfContext, paths: FontPaths) -> Self {
+        Self {
+            context,
+            paths,
+            loaded: HashMap::new(),
+        }
     }
 
-    /// Bold text uses SDL_ttf's synthetic emboldening of the same font file,
-    /// so the sandbox still needs only one font mounted.
-    fn styled(&mut self, size: u16, bold: bool) -> Result<&Font<'a, 'static>, String> {
-        Ok(match self.loaded.entry((size, bold)) {
+    fn get(&mut self, size: u16) -> Result<&Font<'a, 'static>, String> {
+        self.styled(size, Face::default())
+    }
+
+    /// Bold and italic use SDL_ttf's synthetic styles on the regular file of
+    /// each family, so the sandbox needs only three fonts mounted.
+    fn styled(&mut self, size: u16, face: Face) -> Result<&Font<'a, 'static>, String> {
+        Ok(match self.loaded.entry((size, face)) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
-                let mut font = self.context.load_font(&self.path, size)?;
-                if bold {
-                    font.set_style(sdl2::ttf::FontStyle::BOLD);
+                let mut font = self.context.load_font(self.paths.get(face.family), size)?;
+                let mut style = sdl2::ttf::FontStyle::NORMAL;
+                if face.bold {
+                    style |= sdl2::ttf::FontStyle::BOLD;
                 }
+                if face.italic {
+                    style |= sdl2::ttf::FontStyle::ITALIC;
+                }
+                font.set_style(style);
                 slot.insert(font)
             }
         })
+    }
+}
+
+/// Font files for the generic families. Only sans is required; pages asking
+/// for serif or monospace fall back to it when those are not installed.
+#[derive(Clone, Debug)]
+pub struct FontPaths {
+    pub sans: PathBuf,
+    pub serif: Option<PathBuf>,
+    pub mono: Option<PathBuf>,
+}
+
+impl FontPaths {
+    pub fn system() -> Result<Self, String> {
+        let find = |names: &[&str]| {
+            names
+                .iter()
+                .flat_map(|name| {
+                    [
+                        "/usr/share/fonts/TTF",
+                        "/usr/share/fonts/truetype/dejavu",
+                        "/usr/share/fonts/liberation",
+                        "/usr/share/fonts/truetype/liberation",
+                    ]
+                    .map(|directory| Path::new(directory).join(name))
+                })
+                .find(|path| path.is_file())
+        };
+        Ok(Self {
+            sans: font_path()?,
+            serif: find(&["DejaVuSerif.ttf", "LiberationSerif-Regular.ttf"]),
+            mono: find(&["DejaVuSansMono.ttf", "LiberationMono-Regular.ttf"]),
+        })
+    }
+
+    /// One file for every family, as tests use.
+    #[cfg(test)]
+    pub fn sans_only(sans: PathBuf) -> Self {
+        Self {
+            sans,
+            serif: None,
+            mono: None,
+        }
+    }
+
+    /// The paths the renderer sandbox mounts the files at.
+    fn sandbox() -> Self {
+        let mounted = |path: &str| Some(PathBuf::from(path)).filter(|path| path.is_file());
+        Self {
+            sans: PathBuf::from("/font.ttf"),
+            serif: mounted("/serif.ttf"),
+            mono: mounted("/mono.ttf"),
+        }
+    }
+
+    fn get(&self, family: Family) -> &Path {
+        match family {
+            Family::Serif => self.serif.as_deref(),
+            Family::Mono => self.mono.as_deref(),
+            Family::Sans => None,
+        }
+        .unwrap_or(&self.sans)
     }
 }
 
@@ -1116,11 +1186,18 @@ fn paint(
                 color,
                 underline,
                 bold,
+                italic,
+                family,
                 ..
             } => {
+                let face = Face {
+                    bold: *bold,
+                    italic: *italic,
+                    family: *family,
+                };
                 let height = text(
                     canvas,
-                    fonts.styled(*size, *bold)?,
+                    fonts.styled(*size, face)?,
                     value,
                     *color,
                     bounds.x,
@@ -1193,7 +1270,9 @@ mod tests {
         let next = network::Mode::Loopback.resolve(&url, "/next")?;
         let mut browser = Browser::remote(
             url.clone(),
-            std::sync::Arc::new(Renderer::new(&std::env::current_exe().unwrap())?),
+            std::sync::Arc::new(Renderer::new(&FontPaths::sans_only(
+                std::env::current_exe().unwrap(),
+            ))?),
             std::sync::Arc::new(network::Session::new(None, 0, 0)?),
         );
         let remote = browser.remote.as_mut().unwrap();
@@ -1245,11 +1324,7 @@ mod tests {
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
         let ttf = sdl2::ttf::init().map_err(|error| error.to_string())?;
-        let mut fonts = Fonts {
-            context: &ttf,
-            path: font_path()?,
-            loaded: HashMap::new(),
-        };
+        let mut fonts = Fonts::new(&ttf, FontPaths::system()?);
         let window = video
             .window("Apollo raster test", 320, 160)
             .hidden()
@@ -1262,7 +1337,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let remote = Browser::remote(
             network::Mode::Loopback.parse("http://127.0.0.1:8080/")?,
-            std::sync::Arc::new(Renderer::new(&fonts.path)?),
+            std::sync::Arc::new(Renderer::new(&fonts.paths)?),
             std::sync::Arc::new(network::Session::new(None, 0, 0)?),
         );
         let blank = remote.page(&mut fonts, 320)?;

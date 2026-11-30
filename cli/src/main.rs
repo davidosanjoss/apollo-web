@@ -45,7 +45,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "desktop")]
     if args.len() == 1 && args[0] == "check-sandbox" {
-        worker::Renderer::new(&desktop::font_path()?)?.audit()?;
+        worker::Renderer::new(&desktop::FontPaths::system()?)?.audit()?;
         println!("Sandbox verificada: renderização, IPC, arquivos privados, ambiente e rede.");
         return Ok(());
     }
@@ -56,7 +56,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "desktop")]
     if args.len() == 1 && args[0] == "check-javascript" {
-        worker::Renderer::new(&desktop::font_path()?)?.audit_javascript()?;
+        worker::Renderer::new(&desktop::FontPaths::system()?)?.audit_javascript()?;
         println!("QuickJS-NG verificado: sandbox, clique, timer e atualização do DOM.");
         return Ok(());
     }

@@ -2,6 +2,7 @@
 mod live;
 pub use live::{LiveRenderer, Update, run as run_live};
 
+use crate::desktop::FontPaths;
 use crate::subresources::{self, Fetched, RenderInput};
 use apollo_engine::{
     MAX_INPUT_BYTES,
@@ -27,14 +28,19 @@ const PROTOCOL: [u8; 4] = *b"APL1";
 #[derive(Clone)]
 pub struct Renderer {
     executable: PathBuf,
-    font: PathBuf,
+    fonts: FontPaths,
 }
 
 impl Renderer {
-    pub fn new(font: &Path) -> Result<Self, String> {
+    pub fn new(fonts: &FontPaths) -> Result<Self, String> {
+        let canonical = |path: &Path| path.canonicalize().map_err(|error| error.to_string());
         Ok(Self {
             executable: std::env::current_exe().map_err(|error| error.to_string())?,
-            font: font.canonicalize().map_err(|error| error.to_string())?,
+            fonts: FontPaths {
+                sans: canonical(&fonts.sans)?,
+                serif: fonts.serif.as_deref().map(canonical).transpose()?,
+                mono: fonts.mono.as_deref().map(canonical).transpose()?,
+            },
         })
     }
 
@@ -222,8 +228,17 @@ impl Renderer {
             ])
             .arg(&self.executable)
             .args(["/apollo", "--ro-bind"])
-            .arg(&self.font)
-            .args(["/font.ttf", "--remount-ro", "/", "--", "/apollo"]);
+            .arg(&self.fonts.sans)
+            .arg("/font.ttf");
+        for (path, target) in [
+            (&self.fonts.serif, "/serif.ttf"),
+            (&self.fonts.mono, "/mono.ttf"),
+        ] {
+            if let Some(path) = path {
+                command.arg("--ro-bind").arg(path).arg(target);
+            }
+        }
+        command.args(["--remount-ro", "/", "--", "/apollo"]);
         command
     }
 }
