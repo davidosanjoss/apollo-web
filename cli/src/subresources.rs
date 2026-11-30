@@ -1,11 +1,16 @@
 use crate::network::Blocked;
 use apollo_engine::layout::assets::{
-    Assets, Bitmap, MAX_IMAGE_PIXELS, MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES, Resource, ResourceKind,
+    Assets, Bitmap, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES,
+    Resource, ResourceKind,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Cursor, Read},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -13,8 +18,9 @@ pub const MAX_WIRE: u64 = 26 * 1024 * 1024;
 const MAX_CSS: usize = 128 * 1024;
 pub const MAX_SCRIPT: usize = 64 * 1024;
 pub const SCRIPT_BUDGET: usize = 512 * 1024;
-const MAX_PNG: usize = 256 * 1024;
-const BATCH_BUDGET: usize = 768 * 1024;
+/// Compressed bytes per image and for all subresources of one document.
+const MAX_IMAGE: usize = 512 * 1024;
+const BATCH_BUDGET: usize = 6 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub struct RenderInput {
@@ -44,11 +50,17 @@ impl RenderInput {
 #[derive(Serialize, Deserialize)]
 pub struct Fetched {
     pub resource: Resource,
+    #[serde(with = "apollo_engine::layout::assets::base64_bytes")]
     pub body: Vec<u8>,
 }
 
-/// Fetches the references a document declared. With `protect`, the shield
-/// skips ads and trackers before any connection and counts them.
+/// Concurrent connections for one document's subresources.
+const WORKERS: usize = 6;
+
+/// Fetches the references a document declared, a few at a time, under one
+/// shared deadline and byte budget. With `protect`, the shield skips ads and
+/// trackers before any connection and counts them. Results keep document
+/// order, so earlier images win when the decoded-image budget runs out.
 pub fn fetch(
     session: &crate::network::Session,
     base: &Url,
@@ -57,21 +69,8 @@ pub fn fetch(
 ) -> (Vec<Fetched>, Blocked) {
     let mut blocked = Blocked::default();
     let deadline = Instant::now() + Duration::from_secs(4);
-    let mut budget = BATCH_BUDGET;
-    let mut fetched = Vec::new();
-    let mut script_budget = SCRIPT_BUDGET;
+    let mut jobs = Vec::new();
     for resource in references.into_iter().take(MAX_RESOURCES) {
-        let limit = budget.min(match resource.kind {
-            ResourceKind::Css => MAX_CSS,
-            ResourceKind::Png => MAX_PNG,
-            ResourceKind::Script => MAX_SCRIPT.min(script_budget),
-        });
-        if deadline <= Instant::now() {
-            break;
-        }
-        if limit == 0 {
-            continue;
-        }
         let Ok(url) = session.mode().subresource(base, &resource.href) else {
             continue;
         };
@@ -79,14 +78,73 @@ pub fn fetch(
             blocked.add(category);
             continue;
         }
-        if let Ok(body) = session.resource(base, url, resource.kind, deadline, limit, protect) {
-            budget -= body.len();
-            if resource.kind == ResourceKind::Script {
-                script_budget -= body.len();
-            }
-            fetched.push(Fetched { resource, body });
-        }
+        jobs.push((resource, url));
     }
+    let next = AtomicUsize::new(0);
+    // Remaining bytes for all resources and for scripts.
+    let budgets = Mutex::new((BATCH_BUDGET, SCRIPT_BUDGET));
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS.min(jobs.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((resource, url)) = jobs.get(index) else {
+                        break;
+                    };
+                    if deadline <= Instant::now() {
+                        break;
+                    }
+                    let reserve = |(total, scripts): &mut (usize, usize)| {
+                        let limit = (*total).min(match resource.kind {
+                            ResourceKind::Css => MAX_CSS,
+                            ResourceKind::Image => MAX_IMAGE,
+                            ResourceKind::Script => MAX_SCRIPT.min(*scripts),
+                        });
+                        *total -= limit;
+                        if resource.kind == ResourceKind::Script {
+                            *scripts -= limit;
+                        }
+                        limit
+                    };
+                    let Ok(limit) = budgets.lock().map(|mut budgets| reserve(&mut budgets)) else {
+                        break;
+                    };
+                    if limit == 0 {
+                        continue;
+                    }
+                    let body = session
+                        .resource(base, url.clone(), resource.kind, deadline, limit, protect)
+                        .ok();
+                    let unused = limit - body.as_ref().map_or(0, Vec::len);
+                    if let Ok(mut budgets) = budgets.lock() {
+                        budgets.0 += unused;
+                        if resource.kind == ResourceKind::Script {
+                            budgets.1 += unused;
+                        }
+                    }
+                    if let (Some(body), Ok(mut results)) = (body, results.lock()) {
+                        results.push((index, body));
+                    }
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap_or_default();
+    results.sort_unstable_by_key(|(index, _)| *index);
+    let mut jobs: Vec<_> = jobs
+        .into_iter()
+        .map(|(resource, _)| Some(resource))
+        .collect();
+    let fetched = results
+        .into_iter()
+        .filter_map(|(index, body)| {
+            Some(Fetched {
+                resource: jobs[index].take()?,
+                body,
+            })
+        })
+        .collect();
     (fetched, blocked)
 }
 
@@ -163,8 +221,8 @@ pub fn decode(resources: Vec<Fetched>) -> Assets {
                     assets.styles.insert(item.resource.href, css);
                 }
             }
-            ResourceKind::Png if item.body.len() <= MAX_PNG => {
-                if let Some(bitmap) = png(&item.body, MAX_TOTAL_IMAGE_BYTES - decoded) {
+            ResourceKind::Image if item.body.len() <= MAX_IMAGE => {
+                if let Some(bitmap) = image(&item.body, MAX_TOTAL_IMAGE_BYTES - decoded) {
                     decoded += bitmap.rgba.len();
                     assets
                         .image_keys
@@ -178,29 +236,49 @@ pub fn decode(resources: Vec<Fetched>) -> Assets {
     assets
 }
 
-fn png(body: &[u8], remaining: usize) -> Option<Bitmap> {
+/// Largest source image the sandbox decodes, before scaling it down.
+const MAX_SOURCE_SIDE: usize = 4096;
+const MAX_SOURCE_PIXELS: usize = 8 * 1024 * 1024;
+
+/// Decodes a PNG or JPEG, chosen by its signature rather than the declared
+/// MIME type, and scales it down to the display budget.
+fn image(body: &[u8], remaining: usize) -> Option<Bitmap> {
+    let (width, height, rgba) = if body.starts_with(b"\x89PNG\r\n\x1a\n") {
+        png(body)?
+    } else if body.starts_with(&[0xff, 0xd8, 0xff]) {
+        jpeg(body)?
+    } else {
+        return None;
+    };
+    let bitmap = shrink(width, height, &rgba);
+    (bitmap.valid() && bitmap.rgba.len() <= remaining).then_some(bitmap)
+}
+
+fn source_fits(width: usize, height: usize) -> bool {
+    (1..=MAX_SOURCE_SIDE).contains(&width)
+        && (1..=MAX_SOURCE_SIDE).contains(&height)
+        && width * height <= MAX_SOURCE_PIXELS
+}
+
+fn png(body: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new_with_limits(
         Cursor::new(body),
         png::Limits {
-            bytes: 4 * 1024 * 1024,
+            bytes: MAX_SOURCE_PIXELS * 4,
         },
     );
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
-    let (width, height) = (reader.info().width, reader.info().height);
-    if width == 0 || height == 0 || width > 1024 || height > 1024 {
-        return None;
-    }
-    let pixels = width as usize * height as usize;
-    if pixels > MAX_IMAGE_PIXELS || pixels * 4 > remaining {
+    let (width, height) = (reader.info().width as usize, reader.info().height as usize);
+    if !source_fits(width, height) {
         return None;
     }
     let mut bytes = vec![0; reader.output_buffer_size()?];
     let output = reader.next_frame(&mut bytes).ok()?;
-    if output.width != width || output.height != height {
+    if output.width as usize != width || output.height as usize != height {
         return None;
     }
-    let mut rgba = Vec::with_capacity(pixels * 4);
+    let mut rgba = Vec::with_capacity(width * height * 4);
     for pixel in bytes[..output.buffer_size()].chunks_exact(output.color_type.samples()) {
         rgba.extend_from_slice(&match pixel {
             [g] => [*g, *g, *g, 255],
@@ -210,12 +288,74 @@ fn png(body: &[u8], remaining: usize) -> Option<Bitmap> {
             _ => return None,
         });
     }
-    let bitmap = Bitmap {
-        width,
-        height,
-        rgba,
+    Some((width, height, rgba))
+}
+
+fn jpeg(body: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    use zune_jpeg::{
+        JpegDecoder,
+        zune_core::{colorspace::ColorSpace, options::DecoderOptions},
     };
-    bitmap.valid().then_some(bitmap)
+    let options = DecoderOptions::default()
+        .set_max_width(MAX_SOURCE_SIDE)
+        .set_max_height(MAX_SOURCE_SIDE)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(body), options);
+    decoder.decode_headers().ok()?;
+    let (width, height) = decoder.dimensions()?;
+    if !source_fits(width, height) {
+        return None;
+    }
+    let rgba = decoder.decode().ok()?;
+    (rgba.len() == width * height * 4).then_some((width, height, rgba))
+}
+
+/// Averages pixel blocks so the bitmap fits the per-image budget. Pages keep
+/// images at display size instead of the camera resolution the server sent.
+fn shrink(width: usize, height: usize, rgba: &[u8]) -> Bitmap {
+    let side = MAX_IMAGE_SIDE as usize;
+    let mut scale = (side as f64 / width as f64).min(side as f64 / height as f64);
+    scale = scale.min((MAX_IMAGE_PIXELS as f64 / (width * height) as f64).sqrt());
+    if scale >= 1.0 {
+        return Bitmap {
+            width: width as u32,
+            height: height as u32,
+            rgba: rgba.to_vec(),
+        };
+    }
+    let target_width = ((width as f64 * scale) as usize).max(1);
+    let target_height = ((height as f64 * scale) as usize).max(1);
+    let mut output = Vec::with_capacity(target_width * target_height * 4);
+    for y in 0..target_height {
+        let (top, bottom) = (
+            y * height / target_height,
+            ((y + 1) * height / target_height).max(y * height / target_height + 1),
+        );
+        for x in 0..target_width {
+            let (left, right) = (
+                x * width / target_width,
+                ((x + 1) * width / target_width).max(x * width / target_width + 1),
+            );
+            let mut sum = [0u32; 4];
+            for row in top..bottom {
+                for pixel in rgba[(row * width + left) * 4..(row * width + right) * 4]
+                    .as_chunks::<4>()
+                    .0
+                {
+                    for (total, value) in sum.iter_mut().zip(pixel) {
+                        *total += u32::from(*value);
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)) as u32;
+            output.extend(sum.map(|total| (total / count) as u8));
+        }
+    }
+    Bitmap {
+        width: target_width as u32,
+        height: target_height as u32,
+        rgba: output,
+    }
 }
 
 pub fn read_wire() -> Result<Vec<u8>, String> {
@@ -249,10 +389,28 @@ mod tests {
     #[test]
     fn decodes_png_with_alpha_and_respects_total_pixel_budget() {
         let bytes = sample();
-        let bitmap = png(&bytes, 8).unwrap();
+        let bitmap = image(&bytes, 8).unwrap();
         assert_eq!(bitmap.width, 2);
         assert_eq!(bitmap.rgba, [1, 2, 3, 255, 5, 6, 7, 128]);
-        assert!(png(&bytes, 7).is_none());
-        assert!(png(b"invalid image", MAX_TOTAL_IMAGE_BYTES).is_none());
+        assert!(image(&bytes, 7).is_none());
+        assert!(image(b"invalid image", MAX_TOTAL_IMAGE_BYTES).is_none());
+    }
+
+    #[test]
+    fn decodes_jpeg_by_signature_and_scales_large_images_down() {
+        let bytes = include_bytes!("../../fixtures/amostra.jpg");
+        let bitmap = image(bytes, MAX_TOTAL_IMAGE_BYTES).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (40, 20));
+        // The fixture is red on the left half and blue on the right half.
+        let left = &bitmap.rgba[(10 * 40 + 5) * 4..][..4];
+        let right = &bitmap.rgba[(10 * 40 + 35) * 4..][..4];
+        assert!(left[0] > 200 && left[2] < 60, "{left:?}");
+        assert!(right[2] > 200 && right[0] < 60, "{right:?}");
+
+        let large = shrink(2000, 1000, &vec![128; 2000 * 1000 * 4]);
+        assert!(large.valid());
+        assert!(large.width as usize * large.height as usize <= MAX_IMAGE_PIXELS);
+        assert_eq!(large.width / large.height, 2);
+        assert!(large.rgba.iter().all(|&value| value == 128));
     }
 }

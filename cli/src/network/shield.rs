@@ -90,7 +90,7 @@ impl Shield {
 fn request_type(kind: ResourceKind) -> &'static str {
     match kind {
         ResourceKind::Css => "stylesheet",
-        ResourceKind::Png => "image",
+        ResourceKind::Image => "image",
         ResourceKind::Script => "script",
     }
 }
@@ -248,21 +248,21 @@ mod tests {
         assert_eq!(
             check(
                 "https://www.google-analytics.com/collect?v=1",
-                ResourceKind::Png
+                ResourceKind::Image
             ),
             Some(Category::Trackers)
         );
         assert_eq!(
             check(
                 "https://securepubads.g.doubleclick.net/pagead/ads?x=1",
-                ResourceKind::Png
+                ResourceKind::Image
             ),
             Some(Category::Ads)
         );
         assert_eq!(
             check(
                 "https://s2-oglobo.glbimg.com/abc=/600x0/i.s3.glbimg.com/foto.jpg",
-                ResourceKind::Png
+                ResourceKind::Image
             ),
             None
         );
@@ -274,11 +274,15 @@ mod tests {
         let page = Url::parse("https://news.example/").unwrap();
         let url = |value| Url::parse(value).unwrap();
         assert_eq!(
-            shield.check(&url("https://ads.example/b.png"), &page, ResourceKind::Png),
+            shield.check(
+                &url("https://ads.example/b.png"),
+                &page,
+                ResourceKind::Image
+            ),
             Some(Category::Ads)
         );
         assert_eq!(
-            shield.check(&url("https://track.example/p"), &page, ResourceKind::Png),
+            shield.check(&url("https://track.example/p"), &page, ResourceKind::Image),
             Some(Category::Trackers)
         );
         assert_eq!(

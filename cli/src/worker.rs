@@ -19,7 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_REPLY: usize = 16 * 1024 * 1024;
+/// Pages carry decoded images, up to 16 MiB of RGBA sent as base64.
+const MAX_REPLY: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const PROTOCOL: [u8; 4] = *b"APL1";
 
@@ -48,7 +49,7 @@ impl Renderer {
             script_base: None,
             fetched: vec![Fetched {
                 resource: Resource {
-                    kind: assets::ResourceKind::Png,
+                    kind: assets::ResourceKind::Image,
                     href: "audit.png".into(),
                 },
                 body: include_bytes!("../../fixtures/amostra.png").to_vec(),

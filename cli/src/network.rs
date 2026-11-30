@@ -353,16 +353,15 @@ impl Session {
         if kind == ResourceKind::Script && self.mode != Mode::Loopback {
             return Err("Scripts externos exigem o modo local.".into());
         }
-        let _navigation = self.navigation.lock().map_err(|error| error.to_string())?;
         let connection = self
             .connection
             .read()
             .map_err(|error| error.to_string())?
             .clone();
-        let mime = match kind {
-            apollo_engine::layout::assets::ResourceKind::Css => "text/css",
-            apollo_engine::layout::assets::ResourceKind::Png => "image/png",
-            apollo_engine::layout::assets::ResourceKind::Script => "text/javascript",
+        let mimes: &[&str] = match kind {
+            ResourceKind::Css => &["text/css"],
+            ResourceKind::Image => &["image/png", "image/jpeg", "image/jpg"],
+            ResourceKind::Script => &["text/javascript", "application/javascript"],
         };
         for _ in 0..=MAX_REDIRECTS {
             url = self.mode.subresource(origin, url.as_str())?;
@@ -374,10 +373,14 @@ impl Session {
             if remaining.is_zero() {
                 break;
             }
-            let client = if shield::third_party(&url, origin) {
-                &connection.anonymous
+            // First-party requests share the cookie jar with navigations, so they
+            // take the navigation lock like `fetch`. Third-party requests run
+            // without cookies and in parallel.
+            let (client, _navigation) = if shield::third_party(&url, origin) {
+                (&connection.anonymous, None)
             } else {
-                &connection.client
+                let guard = self.navigation.lock().map_err(|error| error.to_string())?;
+                (&connection.client, Some(guard))
             };
             let response = client
                 .get(url.clone())
@@ -405,10 +408,9 @@ impl Session {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.split(';').next())
                 .is_some_and(|value| {
-                    let value = value.trim();
-                    value.eq_ignore_ascii_case(mime)
-                        || kind == ResourceKind::Script
-                            && value.eq_ignore_ascii_case("application/javascript")
+                    mimes
+                        .iter()
+                        .any(|mime| value.trim().eq_ignore_ascii_case(mime))
                 });
             if response.status().as_u16() != 200
                 || !accepted

@@ -390,11 +390,26 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
                     };
 
                     if name == "img" {
-                        if let Some(bitmap) = css::attr(attrs, "src")
+                        if let Some(bitmap) = assets::image_source(attrs)
                             .and_then(|src| self.image_keys.get(src))
                             .copied()
                             && bitmap < self.page.images.len()
                         {
+                            // HTML width and height act as presentational hints.
+                            let mut style = style;
+                            let hint = |name| {
+                                css::attr(attrs, name)
+                                    .and_then(|value| value.trim().parse::<i32>().ok())
+                                    .filter(|value| (1..=8192).contains(value))
+                            };
+                            if style.width.is_none()
+                                && let Some(width) = hint("width")
+                            {
+                                style.width = Some(css::Width::Pixels(width));
+                                if style.height.is_none() {
+                                    style.height = hint("height");
+                                }
+                            }
                             self.image(bitmap, style, link, line);
                         } else if let Some(alt) = css::attr(attrs, "alt") {
                             self.text(alt, style, link, line);
@@ -629,7 +644,8 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
             outer(width.resolve(available))
         } else if let Node::Element { name, attrs, .. } = node
             && name == "img"
-            && let Some(index) = css::attr(attrs, "src").and_then(|src| self.image_keys.get(src))
+            && let Some(index) =
+                assets::image_source(attrs).and_then(|src| self.image_keys.get(src))
             && let Some(bitmap) = self.page.images.get(*index)
         {
             bitmap.width as i32 + padding
@@ -685,13 +701,17 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
     fn image(&mut self, index: usize, style: Style, link: Option<usize>, line: &mut Line) {
         let bitmap = &self.page.images[index];
         let available = (line.right - line.left).max(1);
-        let width = style
+        let wanted = style
             .width
             .map_or(bitmap.width as i32, |width| width.resolve(available))
-            .min(available);
-        let height = style
-            .height
-            .unwrap_or((bitmap.height as i32 * width / bitmap.width as i32).max(1));
+            .max(1);
+        let width = wanted.min(available);
+        // Keep the aspect ratio when the line is narrower than the image.
+        let height = style.height.map_or(
+            (i64::from(bitmap.height) * i64::from(width) / i64::from(bitmap.width)) as i32,
+            |height| (i64::from(height) * i64::from(width) / i64::from(wanted)) as i32,
+        );
+        let height = height.max(1);
         if style.display == Display::Block || line.x > line.left && width > line.right - line.x {
             self.finish_line(line);
         }
