@@ -91,3 +91,5 @@ Para decisões com impacto duradouro, registro o problema, opções, impacto e e
 | Origem do código e licença | Considerar GPL-3.0-or-later, a licença declarada no Apollo original e no manifesto do laboratório. Confirmar a origem dos trechos reaproveitados antes de incorporá-los. | A escolha orienta o reaproveitamento e as condições de contribuição e distribuição. |
 
 A primeira demonstração será a CLI abrindo uma fixture HTML e mostrando tokens, árvore e texto. Ela permite acompanhar cada transformação antes de introduzir CSS, janela ou rede.
+
+A primeira entrega de recursos do Apollo original adiciona favoritos e histórico persistentes por workspace e modo de navegação. A gravação do histórico é opcional e começa desativada. A interface permite abrir e remover endereços, pausar o registro e limpar a lista local.

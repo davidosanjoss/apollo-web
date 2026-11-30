@@ -103,6 +103,21 @@ A [demonstração de temporizadores](fixtures/javascript-timers.html) usa `setTi
 
 Cada documento aceita até 32 temporizadores de disparo único, com atrasos entre 10 ms e 60 s e callbacks do tipo função. Somente a aba ativa recebe callbacks. Uma aba em segundo plano pode entregar timers vencidos ao voltar a ficar ativa. Recarregar ou hibernar cancela a fila do documento anterior. Cada callback, junto de suas microtarefas, tem o mesmo orçamento de 100 ms dos cliques.
 
+## Favoritos e histórico local
+
+Nos modos `window-url`, `window-js` e `window-web`, cada workspace tem sua própria lista de favoritos e seu próprio histórico. Os dados ficam em `$XDG_DATA_HOME/apollo-web` ou `~/.local/share/apollo-web`, em diretórios separados por modo.
+
+| Ação | Atalho |
+| --- | --- |
+| Adicionar ou remover a página atual dos favoritos | `Ctrl+D` |
+| Abrir favoritos | `Ctrl+Shift+B` |
+| Abrir histórico | `Ctrl+H` |
+| Selecionar, abrir, excluir um item ou fechar o painel | `↑` / `↓`, `Enter`, `Delete`, `Esc` |
+| Ativar ou desativar o registro de novas visitas | `F8` no painel de histórico |
+| Limpar o histórico do workspace atual | `Ctrl+Delete` no painel de histórico |
+
+O histórico começa desativado. Quando ativado, guarda até 256 endereços distintos das navegações concluídas, por ordem da última visita, sem parâmetros de consulta ou fragmentos. Desativar o registro mantém os endereços já gravados até que você os limpe. Cada workspace aceita até 128 favoritos. Salvar um favorito mantém os parâmetros de consulta para abrir o endereço escolhido.
+
 ## Workspaces e limites de recursos
 
 Os controles ficam disponíveis no modo `window-url`. A janela começa em **Pessoal**; `Ctrl+2` abre **Trabalho** na URL inicial e `Ctrl+1` retorna. `Ctrl+T` abre a URL atual em outra aba no mesmo workspace. Use `Ctrl+Tab` para alternar entre abas do workspace e `Ctrl+W` para fechar a aba. O protótipo comporta até 12 abas por janela.

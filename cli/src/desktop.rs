@@ -1,4 +1,5 @@
 mod address;
+mod library;
 mod workspaces;
 
 use crate::{
@@ -89,7 +90,11 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         let viewport = (height as i32 - BAR_HEIGHT).max(1);
         let mut changed = false;
         for tab in &mut tabs {
-            changed |= tab.poll();
+            let (updated, visit) = tab.poll();
+            changed |= updated;
+            if let (Some(workspaces), Some(url)) = (&mut workspaces, visit) {
+                workspaces.record_visit(tab, url);
+            }
         }
         if let Some(workspaces) = &mut workspaces
             && (changed || last_sample.elapsed().as_secs() >= 1)
@@ -119,6 +124,13 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                         .map_err(|error| error.to_string())?;
                 }
                 workspaces.draw_panel(&mut canvas, &mut fonts, &tabs, active)?;
+                workspaces.draw_library(
+                    &mut canvas,
+                    &mut fonts,
+                    &tabs[active],
+                    width,
+                    viewport as u32,
+                )?;
             }
             address.draw(&mut canvas, &mut fonts, width)?;
             canvas.present();
@@ -143,6 +155,9 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
             events.wait_event()
         };
         if address.handle(&event, &mut tabs[active].browser, &video, width as i32) {
+            if let Some(workspaces) = &mut workspaces {
+                workspaces.close_library(&tabs[active]);
+            }
             redraw = true;
             continue;
         }
@@ -337,6 +352,7 @@ impl Browser {
                 live: None,
                 timer_due: None,
                 html: None,
+                visited: false,
                 history: Vec::new(),
                 future: Vec::new(),
                 job: None,
@@ -382,7 +398,7 @@ impl Browser {
         }
     }
 
-    fn poll_remote(&mut self, page: &mut Page) -> bool {
+    fn poll_remote(&mut self, page: &mut Page, visit: &mut Option<reqwest::Url>) -> bool {
         use std::sync::mpsc::TryRecvError;
         let Some(remote) = &mut self.remote else {
             return false;
@@ -434,6 +450,12 @@ impl Browser {
                         }
                     }
                     Action::Script | Action::Resize | Action::Reload | Action::Resume => {}
+                }
+                if matches!(job.action, Action::Follow | Action::Back | Action::Forward)
+                    || (!remote.visited && matches!(job.action, Action::Resume | Action::Reload))
+                {
+                    *visit = Some(result.url.clone());
+                    remote.visited = true;
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);
@@ -751,6 +773,7 @@ struct Remote {
     live: Option<LiveSession>,
     timer_due: Option<Instant>,
     html: Option<std::sync::Arc<RenderInput>>,
+    visited: bool,
     history: Vec<(reqwest::Url, i32)>,
     future: Vec<(reqwest::Url, i32)>,
     job: Option<Job>,
@@ -1129,7 +1152,9 @@ mod tests {
             width: 320,
         });
         sender.send(Err("Falha do renderizador".into())).unwrap();
-        assert!(browser.poll_remote(&mut page));
+        let mut visit = None;
+        assert!(browser.poll_remote(&mut page, &mut visit));
+        assert_eq!(visit, None);
         assert!(!browser.pending());
         assert_eq!(browser.message.as_deref(), Some("Falha do renderizador"));
         assert_eq!(browser.remote.as_ref().unwrap().url, url);
@@ -1151,7 +1176,8 @@ mod tests {
                 live: None,
             }))
             .unwrap();
-        assert!(browser.poll_remote(&mut page));
+        assert!(browser.poll_remote(&mut page, &mut visit));
+        assert_eq!(visit.as_ref(), Some(&next));
         assert!(browser.message.is_none());
         assert_eq!(browser.remote.as_ref().unwrap().url, next);
         assert!(matches!(&page.commands[0], Paint::Text { value, .. } if value == "segunda"));

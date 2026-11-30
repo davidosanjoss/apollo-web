@@ -1,4 +1,4 @@
-use super::{BAR_HEIGHT, Browser, Fonts, WINDOW_TITLE, text};
+use super::{BAR_HEIGHT, Browser, Fonts, WINDOW_TITLE, library::Library, text};
 use crate::{
     cache::{self, Cache},
     network::{Mode, Session},
@@ -58,8 +58,9 @@ impl Tab {
         }
     }
 
-    pub(super) fn poll(&mut self) -> bool {
-        let changed = self.browser.poll_remote(&mut self.page);
+    pub(super) fn poll(&mut self) -> (bool, Option<Url>) {
+        let mut visit = None;
+        let changed = self.browser.poll_remote(&mut self.page, &mut visit);
         if changed
             && self
                 .browser
@@ -73,7 +74,7 @@ impl Tab {
         if changed {
             self.estimate = self.measure();
         }
-        changed
+        (changed, visit)
     }
 
     fn measure(&self) -> u64 {
@@ -104,6 +105,7 @@ pub(super) struct Workspaces {
     scripting: bool,
     renderer: Arc<Renderer>,
     sessions: [Arc<Session>; 2],
+    libraries: [Library; 2],
     limits: Limits,
     sequence: u64,
     panel: bool,
@@ -133,11 +135,17 @@ impl Workspaces {
             Session::with_mode(disk, limits.cache, limits.memory_cache, mode).map(Arc::new)
         };
         let sessions = [session(DIRECTORY_NAMES[0])?, session(DIRECTORY_NAMES[1])?];
+        let group = match (mode, scripting) {
+            (Mode::Public, _) => "web",
+            (Mode::Loopback, true) => "loopback-js",
+            (Mode::Loopback, false) => "loopback",
+        };
         Ok(Self {
             home,
             scripting,
             renderer: Arc::new(renderer),
             sessions,
+            libraries: DIRECTORY_NAMES.map(|workspace| Library::new(group, workspace)),
             limits,
             sequence: 0,
             panel: false,
@@ -154,6 +162,27 @@ impl Workspaces {
         browser
     }
 
+    pub(super) fn record_visit(&mut self, tab: &mut Tab, url: Url) {
+        if let Err(error) = self.libraries[tab.workspace].visit(url) {
+            tab.browser.message = Some(error);
+        }
+    }
+
+    pub(super) fn close_library(&mut self, tab: &Tab) {
+        self.libraries[tab.workspace].close();
+    }
+
+    pub(super) fn draw_library(
+        &self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut Fonts<'_>,
+        tab: &Tab,
+        width: u32,
+        viewport: u32,
+    ) -> Result<(), String> {
+        self.libraries[tab.workspace].draw(canvas, fonts, width, viewport)
+    }
+
     pub(super) fn handle(
         &mut self,
         event: &Event,
@@ -161,6 +190,11 @@ impl Workspaces {
         active: &mut usize,
         width: i32,
     ) -> bool {
+        let tab = &mut tabs[*active];
+        if self.libraries[tab.workspace].handle(event, &mut tab.browser, width) {
+            self.panel = false;
+            return true;
+        }
         if self.panel
             && matches!(event, Event::MouseButtonUp { y, .. }
             if (BAR_HEIGHT..BAR_HEIGHT + PANEL_HEIGHT).contains(y))
@@ -177,6 +211,7 @@ impl Workspaces {
             return false;
         };
         let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+        let previous_workspace = tabs[*active].workspace;
         let target = match (*key, ctrl) {
             (Keycode::T, true) if tabs.len() < TAB_LIMIT => {
                 let tab = &tabs[*active];
@@ -226,6 +261,7 @@ impl Workspaces {
                 }
             }
             (Keycode::F2, false) => {
+                self.libraries[previous_workspace].close();
                 self.panel = !self.panel;
                 None
             }
@@ -265,6 +301,7 @@ impl Workspaces {
             _ => return false,
         };
         if let Some(index) = target {
+            self.libraries[previous_workspace].close();
             *active = index;
             self.sequence += 1;
             tabs[index].used = self.sequence;
@@ -454,6 +491,7 @@ mod tests {
             scripting: false,
             renderer,
             sessions: [make_session(), make_session()],
+            libraries: std::array::from_fn(|_| Library::at(None)),
             limits: Limits {
                 cache: 0,
                 memory: 200,
@@ -507,7 +545,7 @@ mod tests {
                 live: None,
             }))
             .unwrap();
-        assert!(tabs[1].poll());
+        assert!(tabs[1].poll().0);
         assert!(!tabs[1].sleeping);
         assert_eq!(tabs[1].browser.scroll, 24);
         assert_eq!(tabs[1].browser.remote.as_ref().unwrap().url, url);
