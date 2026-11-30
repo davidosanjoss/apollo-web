@@ -305,7 +305,7 @@ pub fn run(width: &str) -> Result<(), String> {
     let nodes = apollo_engine::parse(&request.html).map_err(|error| error.to_string())?;
     let page = super::desktop::render_worker(
         &nodes,
-        subresources::decode(request.fetched, request.hidden),
+        subresources::decode(request.fetched, request.hidden, &nodes),
         width,
     )?;
     let mut output = io::stdout().lock();

@@ -25,6 +25,8 @@ pub enum Token {
     Start {
         name: String,
         attrs: Vec<(String, String)>,
+        /// `<path/>`: only meaningful inside SVG, where it closes the element.
+        self_closing: bool,
     },
     End(String),
     Text(String),
@@ -100,8 +102,25 @@ fn tag(input: &str) -> Option<(Token, &str)> {
     let mut attrs = Vec::new();
     let mut seen = std::collections::HashSet::new();
     loop {
-        if let Some(after) = rest.strip_prefix('>').or_else(|| rest.strip_prefix("/>")) {
-            return Some((Token::Start { name, attrs }, after));
+        if let Some(after) = rest.strip_prefix('>') {
+            return Some((
+                Token::Start {
+                    name,
+                    attrs,
+                    self_closing: false,
+                },
+                after,
+            ));
+        }
+        if let Some(after) = rest.strip_prefix("/>") {
+            return Some((
+                Token::Start {
+                    name,
+                    attrs,
+                    self_closing: true,
+                },
+                after,
+            ));
         }
         let end = rest
             .find(|ch| html_space(ch) || matches!(ch, '=' | '>' | '/' | '<' | '"' | '\''))
@@ -197,7 +216,15 @@ pub fn parse(input: &str) -> Result<Vec<Node>, Error> {
     let mut open = Vec::new();
     for token in tokenize(input)? {
         match token {
-            Token::Start { name, attrs } => {
+            Token::Start {
+                name,
+                attrs,
+                self_closing,
+            } => {
+                // Foreign content: inside <svg>, "/>" closes the element.
+                let foreign = self_closing
+                    && (name == "svg"
+                        || open.iter().any(|element: &Element| element.name == "svg"));
                 let implicit_close = match name.as_str() {
                     "li" => open
                         .iter()
@@ -216,23 +243,25 @@ pub fn parse(input: &str) -> Result<Vec<Node>, Error> {
                     attrs,
                     children: Vec::new(),
                 };
-                if matches!(
-                    element.name.as_str(),
-                    "area"
-                        | "base"
-                        | "br"
-                        | "col"
-                        | "embed"
-                        | "hr"
-                        | "img"
-                        | "input"
-                        | "link"
-                        | "meta"
-                        | "param"
-                        | "source"
-                        | "track"
-                        | "wbr"
-                ) {
+                if foreign
+                    || matches!(
+                        element.name.as_str(),
+                        "area"
+                            | "base"
+                            | "br"
+                            | "col"
+                            | "embed"
+                            | "hr"
+                            | "img"
+                            | "input"
+                            | "link"
+                            | "meta"
+                            | "param"
+                            | "source"
+                            | "track"
+                            | "wbr"
+                    )
+                {
                     children(&mut open, &mut roots).push(element.into_node());
                 } else {
                     if open.len() == MAX_DEPTH {
@@ -330,7 +359,7 @@ fn paint(nodes: &[Node], output: &mut String, pending_space: &mut bool) {
                 }
             }
             Node::Element { name, children, .. } => match name.as_str() {
-                "head" | "script" | "style" | "template" => {}
+                "head" | "script" | "style" | "svg" | "template" => {}
                 "br" => {
                     output.push('\n');
                     *pending_space = false;
@@ -358,6 +387,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn self_closing_tags_close_only_inside_svg() {
+        let nodes = parse(r#"<svg><path d="M0"/><circle r="1"/></svg><div/>x"#).unwrap();
+        let Node::Element { children, .. } = &nodes[0] else {
+            panic!("svg")
+        };
+        assert_eq!(children.len(), 2, "{children:?}");
+        // In HTML, "/>" on a normal element is ignored, so the text is a child.
+        let Node::Element { children, .. } = &nodes[1] else {
+            panic!("div")
+        };
+        assert_eq!(children, &[Node::Text("x".into())]);
+    }
+
+    #[test]
     fn parses_attributes_and_entities() {
         let tokens =
             tokenize(r#"<A HREF="a>b&amp;c" href=ignored checked>Olá &#x1F680;</A>"#).unwrap();
@@ -369,7 +412,8 @@ mod tests {
                     attrs: vec![
                         ("href".into(), "a>b&c".into()),
                         ("checked".into(), String::new())
-                    ]
+                    ],
+                    self_closing: false,
                 },
                 Token::Text("Olá 🚀".into()),
                 Token::End("a".into()),

@@ -238,7 +238,7 @@ pub fn run() -> Result<(), String> {
         &document.fetched,
     )
     .ok();
-    let mut assets = subresources::decode(document.fetched, document.hidden);
+    let mut assets = subresources::decode(document.fetched, document.hidden, &nodes);
     loop {
         assets.scripting = scripts.is_some();
         let mut page =

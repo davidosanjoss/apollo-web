@@ -1,8 +1,9 @@
 use crate::network::Blocked;
 use apollo_engine::layout::assets::{
-    Assets, Bitmap, MAX_HIDDEN, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_RESOURCES,
+    Assets, Bitmap, MAX_HIDDEN, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_IMAGES, MAX_RESOURCES,
     MAX_TOTAL_IMAGE_BYTES, Resource, ResourceKind,
 };
+use apollo_engine::{Node, layout::svg};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -215,7 +216,7 @@ pub fn fetch_module_graph(
     }
 }
 
-pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>) -> Assets {
+pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>, nodes: &[Node]) -> Assets {
     let mut assets = Assets {
         hidden: hidden
             .into_iter()
@@ -225,6 +226,22 @@ pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>) -> Assets {
         ..Assets::default()
     };
     let mut decoded = 0;
+    // Inline SVGs come first: they are logos and icons in the page header,
+    // cheap to draw, and would otherwise lose the budget to photos further
+    // down. They get at most a quarter of it, at twice their CSS size so
+    // icons stay sharp when a stylesheet enlarges them.
+    for inline in svg::collect(nodes) {
+        if assets.images.len() >= MAX_IMAGES {
+            break;
+        }
+        if let Some(bitmap) = vector(inline.markup.as_bytes(), 2.0)
+            && decoded + bitmap.rgba.len() <= MAX_TOTAL_IMAGE_BYTES / 4
+        {
+            decoded += bitmap.rgba.len();
+            assets.image_keys.insert(inline.key, assets.images.len());
+            assets.images.push(bitmap);
+        }
+    }
     for item in resources.into_iter().take(MAX_RESOURCES) {
         match item.resource.kind {
             ResourceKind::Css if item.body.len() <= MAX_CSS => {
@@ -258,11 +275,71 @@ fn image(body: &[u8], remaining: usize) -> Option<Bitmap> {
         png(body)?
     } else if body.starts_with(&[0xff, 0xd8, 0xff]) {
         jpeg(body)?
+    } else if is_svg(body) {
+        let bitmap = vector(body, 1.0)?;
+        return (bitmap.rgba.len() <= remaining).then_some(bitmap);
     } else {
         return None;
     };
     let bitmap = shrink(width, height, &rgba);
     (bitmap.valid() && bitmap.rgba.len() <= remaining).then_some(bitmap)
+}
+
+/// SVG files start with markup; the `<svg` tag sits within the prologue.
+fn is_svg(body: &[u8]) -> bool {
+    let head = &body[..body.len().min(4096)];
+    let text = String::from_utf8_lossy(head);
+    let text = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    text.starts_with('<') && text.contains("<svg")
+}
+
+/// Rasterizes SVG markup with resvg, at `scale` times its own size and within
+/// the per-image budget. External references never load: `<image>` hrefs
+/// resolve to nothing, so a page cannot make the renderer read local files.
+fn vector(markup: &[u8], scale: f32) -> Option<Bitmap> {
+    use resvg::{tiny_skia, usvg};
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        max_depth: 32,
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_data(markup, &options).ok()?;
+    let size = tree.size();
+    let side = MAX_IMAGE_SIDE as f32;
+    let scale = scale
+        .min(side / size.width())
+        .min(side / size.height())
+        .min((MAX_IMAGE_PIXELS as f32 / (size.width() * size.height())).sqrt());
+    let width = (size.width() * scale).round().clamp(1.0, side) as u32;
+    let height = (size.height() * scale).round().clamp(1.0, side) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(
+            width as f32 / size.width(),
+            height as f32 / size.height(),
+        ),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia stores premultiplied alpha; bitmaps use straight alpha.
+    let mut rgba = pixmap.take();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = (u16::from(*channel) * 255 / alpha).min(255) as u8;
+            }
+        }
+    }
+    let bitmap = Bitmap {
+        width,
+        height,
+        rgba,
+    };
+    bitmap.valid().then_some(bitmap)
 }
 
 fn source_fits(width: usize, height: usize) -> bool {
@@ -405,6 +482,30 @@ mod tests {
         assert_eq!(bitmap.rgba, [1, 2, 3, 255, 5, 6, 7, 128]);
         assert!(image(&bytes, 7).is_none());
         assert!(image(b"invalid image", MAX_TOTAL_IMAGE_BYTES).is_none());
+    }
+
+    #[test]
+    fn rasterizes_svg_files_and_inline_svgs_without_loading_files() {
+        let file = br#"<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let bitmap = image(file, MAX_TOTAL_IMAGE_BYTES).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (20, 10));
+        assert_eq!(&bitmap.rgba[(5 * 20 + 5) * 4..][..4], &[255, 0, 0, 255]);
+        assert_eq!(bitmap.rgba[(5 * 20 + 15) * 4 + 3], 0);
+
+        // An <image> pointing at a local file must render nothing.
+        let local = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><image href="/etc/hostname" width="4" height="4"/></svg>"#;
+        let blank = image(local, MAX_TOTAL_IMAGE_BYTES).unwrap();
+        assert!(blank.rgba.iter().all(|&value| value == 0));
+
+        let nodes = apollo_engine::parse(
+            r#"<p><svg viewBox="0 0 8 8"><circle cx="4" cy="4" r="4" fill="blue"/></svg></p>"#,
+        )
+        .unwrap();
+        let assets = decode(Vec::new(), Vec::new(), &nodes);
+        let bitmap = &assets.images[0];
+        assert_eq!((bitmap.width, bitmap.height), (16, 16));
+        assert_eq!(&bitmap.rgba[(8 * 16 + 8) * 4..][..4], &[0, 0, 255, 255]);
     }
 
     #[test]

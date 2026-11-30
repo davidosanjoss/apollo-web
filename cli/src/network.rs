@@ -367,7 +367,7 @@ impl Session {
             .clone();
         let mimes: &[&str] = match kind {
             ResourceKind::Css => &["text/css"],
-            ResourceKind::Image => &["image/png", "image/jpeg", "image/jpg"],
+            ResourceKind::Image => &["image/png", "image/jpeg", "image/jpg", "image/svg+xml"],
             ResourceKind::Script => &["text/javascript", "application/javascript"],
         };
         for _ in 0..=MAX_REDIRECTS {

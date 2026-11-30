@@ -22,12 +22,13 @@ tokio = { version = "1", features = ["net"], optional = true }
 rquickjs = { version = "=0.15.0", features = ["loader"], optional = true }
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"], optional = true }
 zune-jpeg = { version = "0.5", optional = true }
+resvg = { version = "0.50", default-features = false, optional = true }
 
 [build-dependencies]
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"], optional = true }
 
 [features]
-desktop = ["dep:base64", "dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "dep:png", "dep:tokio", "dep:rquickjs", "dep:adblock", "dep:zune-jpeg", "apollo-engine/serde"]
+desktop = ["dep:base64", "dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "dep:png", "dep:tokio", "dep:rquickjs", "dep:adblock", "dep:zune-jpeg", "dep:resvg", "apollo-engine/serde"]
 
 [dev-dependencies]
 rcgen = "0.14"

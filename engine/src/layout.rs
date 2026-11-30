@@ -4,11 +4,12 @@ pub mod assets;
 mod css;
 pub mod forms;
 pub mod query;
+pub mod svg;
 use forms::{Control, ControlKind, Form, MAX_CONTROLS};
 
-use assets::{Assets, Bitmap};
 #[cfg(feature = "serde")]
-use assets::{MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES};
+use assets::MAX_TOTAL_IMAGE_BYTES;
+use assets::{Assets, Bitmap};
 
 use crate::{Node, html_space};
 use css::{Align, Display, Element, Style, Stylesheet};
@@ -132,7 +133,7 @@ impl Page {
                             && !value.chars().any(char::is_control)
                     })
             })
-            && self.images.len() <= MAX_RESOURCES
+            && self.images.len() <= assets::MAX_IMAGES
             && self.images.iter().all(Bitmap::valid)
             && self
                 .images
@@ -426,6 +427,26 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
                     } else {
                         link
                     };
+
+                    if name == "svg" {
+                        if let Some(bitmap) = svg::key(node)
+                            .and_then(|key| self.image_keys.get(&key))
+                            .copied()
+                            && bitmap < self.page.images.len()
+                        {
+                            // The bitmap is rasterized at twice the CSS size for sharpness.
+                            let (width, height) = svg::size(attrs);
+                            let mut style = style;
+                            if style.width.is_none() {
+                                style.width = Some(css::Width::Pixels(width));
+                                if style.height.is_none() {
+                                    style.height = Some(height);
+                                }
+                            }
+                            self.image(bitmap, style, link, line);
+                        }
+                        continue;
+                    }
 
                     if name == "img" {
                         if let Some(bitmap) = assets::image_source(attrs)
@@ -734,13 +755,8 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
             padding
         } else if let Some(width) = style.width {
             outer(width.resolve(available))
-        } else if let Node::Element { name, attrs, .. } = node
-            && name == "img"
-            && let Some(index) =
-                assets::image_source(attrs).and_then(|src| self.image_keys.get(src))
-            && let Some(bitmap) = self.page.images.get(*index)
-        {
-            bitmap.width as i32 + padding
+        } else if let Some(replaced) = self.replaced_width(node) {
+            replaced + padding
         } else {
             // Approximates the max-content width with the longest of the first
             // lines, so a column that starts with a short label still gets
@@ -759,12 +775,51 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
                 })
                 .max()
                 .unwrap_or(0);
-            widest + padding
+            // Logos often sit next to hidden text, so images inside count too.
+            let mut images = 0;
+            self.widest_image(node, 0, &mut images);
+            widest.max(images) + padding
         };
         if let Some(max) = style.max_width {
             width = width.min(outer(max.resolve(available)));
         }
         width + style.margin[1].unwrap_or(0) + style.margin[3].unwrap_or(0)
+    }
+
+    /// Intrinsic width of an `<img>` with a decoded bitmap or an inline `<svg>`.
+    fn replaced_width(&self, node: &Node) -> Option<i32> {
+        let Node::Element { name, attrs, .. } = node else {
+            return None;
+        };
+        match name.as_str() {
+            "img" => {
+                let index = assets::image_source(attrs).and_then(|src| self.image_keys.get(src))?;
+                let bitmap = self.page.images.get(*index)?;
+                let hint = css::attr(attrs, "width")
+                    .and_then(|value| value.trim().parse::<i32>().ok())
+                    .filter(|value| (1..=8192).contains(value));
+                Some(hint.unwrap_or(bitmap.width as i32))
+            }
+            "svg" => {
+                let key = svg::key(node)?;
+                self.image_keys
+                    .contains_key(&key)
+                    .then(|| svg::size(attrs).0)
+            }
+            _ => None,
+        }
+    }
+
+    fn widest_image(&self, node: &Node, depth: usize, widest: &mut i32) {
+        if let Some(width) = self.replaced_width(node) {
+            *widest = (*widest).max(width);
+        } else if let Node::Element { children, .. } = node
+            && depth < 8
+        {
+            for child in children.iter().take(64) {
+                self.widest_image(child, depth + 1, widest);
+            }
+        }
     }
 
     fn control(&mut self, control: Control, line: &mut Line) {

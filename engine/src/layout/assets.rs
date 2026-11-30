@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 /// References a document may load: stylesheets, images and scripts.
 pub const MAX_RESOURCES: usize = 64;
+/// Bitmaps per page: fetched images plus rasterized inline SVGs.
+pub const MAX_IMAGES: usize = MAX_RESOURCES + super::svg::MAX_INLINE;
 /// Largest decoded image after scaling it down to display size.
 pub const MAX_IMAGE_PIXELS: usize = 256 * 1024;
 pub const MAX_IMAGE_SIDE: u32 = 1024;
