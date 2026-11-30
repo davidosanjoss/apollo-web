@@ -12,13 +12,16 @@ const MAX_IDS: usize = 256;
 const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 const MAX_SCRIPTS: usize = 32;
 const MAX_TEXT: usize = 4096;
+const MAX_CLASS: usize = 1024;
 const DEADLINE: Duration = Duration::from_millis(100);
 const ADAPTER: &str = include_str!("javascript/dom.js");
 
 struct Entry {
     text: String,
+    classes: String,
     button: bool,
-    dirty: bool,
+    text_dirty: bool,
+    class_dirty: bool,
 }
 
 // Persistent handles must be dropped before the context and runtime.
@@ -58,21 +61,34 @@ impl DocumentScripts {
                 let write = entries.clone();
                 let adapter: Function = ctx.eval(ADAPTER)?;
                 let dispatch: Function = adapter.call((
-                    Function::new(ctx.clone(), move |id: String| {
-                        read.borrow().get(&id).map(|entry| entry.text.clone())
-                    })?,
-                    Function::new(ctx.clone(), move |id: String, value: String| {
-                        if value.len() <= MAX_TEXT
-                            && let Some(entry) = write.borrow_mut().get_mut(&id)
-                        {
-                            entry.text = value;
-                            entry.dirty = true;
+                    Function::new(ctx.clone(), move |id: String, property: String| {
+                        let entries = read.borrow();
+                        let entry = entries.get(&id)?;
+                        match property.as_str() {
+                            "text" => Some(entry.text.clone()),
+                            "class" => Some(entry.classes.clone()),
+                            _ => None,
                         }
                     })?,
+                    Function::new(
+                        ctx.clone(),
+                        move |id: String, property: String, value: String| {
+                            if let Some(entry) = write.borrow_mut().get_mut(&id) {
+                                match property.as_str() {
+                                    "text" if value.len() <= MAX_TEXT => {
+                                        entry.text = value;
+                                        entry.text_dirty = true;
+                                    }
+                                    "class" if value.len() <= MAX_CLASS => {
+                                        entry.classes = value;
+                                        entry.class_dirty = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        },
+                    )?,
                 ))?;
-                for script in scripts {
-                    ctx.eval::<(), _>(script.as_bytes())?;
-                }
                 Ok(Persistent::save(&ctx, dispatch))
             })
             .map_err(|_| "Script inline interrompido ou inválido.".to_owned())?;
@@ -83,6 +99,16 @@ impl DocumentScripts {
             deadline,
             entries,
         };
+        for script in scripts {
+            session.check_deadline()?;
+            session
+                .context
+                .with(|ctx| ctx.eval::<(), _>(script.as_bytes()))
+                .map_err(|_| "Script inline interrompido ou inválido.".to_owned())?;
+            session.drain_jobs()?;
+        }
+        session.dispatch_event("DOMContentLoaded", "")?;
+        session.drain_jobs()?;
         session.commit(nodes);
         Ok(session)
     }
@@ -98,14 +124,41 @@ impl DocumentScripts {
             return Err("Botão JavaScript indisponível.".into());
         }
         *self.deadline.lock().map_err(|error| error.to_string())? = Instant::now() + DEADLINE;
+        self.dispatch_event("click", id)?;
+        self.drain_jobs()?;
+        self.commit(nodes);
+        Ok(())
+    }
+
+    fn dispatch_event(&self, kind: &str, id: &str) -> Result<(), String> {
+        self.check_deadline()?;
         self.context
             .with(|ctx| {
                 let dispatch = self.dispatch.clone().restore(&ctx)?;
-                dispatch.call::<_, ()>((id,))
+                dispatch.call::<_, ()>((kind, id))
             })
-            .map_err(|_| "Clique JavaScript interrompido ou inválido.".to_owned())?;
-        self.commit(nodes);
-        Ok(())
+            .map_err(|_| "Evento JavaScript interrompido ou inválido.".to_owned())
+    }
+
+    fn drain_jobs(&self) -> Result<(), String> {
+        self.check_deadline()?;
+        self.context.with(|ctx| {
+            ctx.drain_jobs()
+                .map_err(|_| "Microtarefa JavaScript interrompida ou inválida.".to_owned())
+        })?;
+        self.check_deadline()
+    }
+
+    fn check_deadline(&self) -> Result<(), String> {
+        if self
+            .deadline
+            .lock()
+            .is_ok_and(|deadline| Instant::now() < *deadline)
+        {
+            Ok(())
+        } else {
+            Err("JavaScript excedeu o prazo.".into())
+        }
     }
 
     pub fn heap_bytes(&self) -> u64 {
@@ -162,10 +215,14 @@ fn collect<'a>(
             text_content(children, &mut text);
             entries.entry(id.to_owned()).or_insert_with(|| Entry {
                 text,
+                classes: attr(attrs, "class").map_or_else(String::new, |value| {
+                    value[..value.floor_char_boundary(value.len().min(MAX_CLASS))].to_owned()
+                }),
                 button: name == "button"
                     && attr(attrs, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("button"))
                     && attr(attrs, "disabled").is_none(),
-                dirty: false,
+                text_dirty: false,
+                class_dirty: false,
             });
         }
         collect(children, scripts, entries);
@@ -206,13 +263,20 @@ fn apply(nodes: &mut [Node], entries: &mut HashMap<String, Entry>) {
         ) {
             continue;
         }
-        if let Some(entry) = attr(attrs, "id").and_then(|id| entries.remove(id))
-            && entry.dirty
-        {
-            *children = vec![Node::Text(entry.text)];
-        } else {
-            apply(children, entries);
+        if let Some(entry) = attr(attrs, "id").and_then(|id| entries.remove(id)) {
+            if entry.class_dirty {
+                if let Some((_, classes)) = attrs.iter_mut().find(|(name, _)| name == "class") {
+                    *classes = entry.classes;
+                } else {
+                    attrs.push(("class".into(), entry.classes));
+                }
+            }
+            if entry.text_dirty {
+                *children = vec![Node::Text(entry.text)];
+                continue;
+            }
         }
+        apply(children, entries);
     }
 }
 
@@ -227,6 +291,59 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use apollo_engine::{parse, render_text};
+
+    #[test]
+    fn inline_script_microtasks_run_before_the_next_script_and_ready_event() {
+        let mut nodes = parse(r#"
+            <p id=result>original</p>
+            <script>
+              const target = document.getElementById("result");
+              Promise.resolve().then(() => { target.textContent = "primeira"; });
+            </script>
+            <script>
+              if (target.textContent !== "primeira" || document.readyState !== "loading") throw Error("ordem");
+              document.addEventListener("DOMContentLoaded", () => {
+                if (document.readyState !== "interactive") throw Error("estado");
+                target.textContent += "-pronta";
+              });
+            </script>
+        "#).unwrap();
+        DocumentScripts::start(&mut nodes).unwrap();
+        assert_eq!(render_text(&nodes), "primeira-pronta");
+    }
+
+    #[test]
+    fn ready_events_and_promise_callbacks_commit_css_changes_before_paint() {
+        use apollo_engine::layout::{Color, Paint, layout};
+
+        let mut nodes = parse(include_str!("../../fixtures/javascript-local.html")).unwrap();
+        let session = DocumentScripts::start(&mut nodes).unwrap();
+        let paint = |nodes: &[Node], label: &str, color: Color| {
+            layout(nodes, 500, |word, _| word.len() as i32 * 5).commands.iter().any(|command| {
+                matches!(command, Paint::Text { value, color: actual, .. } if value == label && *actual == color)
+            })
+        };
+        assert!(paint(&nodes, "Cliques-0", Color(25, 63, 100)));
+        session.click(&mut nodes, "counter").unwrap();
+        assert!(paint(&nodes, "Cliques-1", Color(20, 100, 54)));
+    }
+
+    #[test]
+    fn microtask_deadline_keeps_pending_changes_out_of_the_dom() {
+        let mut nodes = parse(
+            r#"
+            <p id=result>preservado</p>
+            <script>
+              document.getElementById("result").textContent = "parcial";
+              const again = () => Promise.resolve().then(again);
+              Promise.resolve().then(again);
+            </script>
+        "#,
+        )
+        .unwrap();
+        assert!(DocumentScripts::start(&mut nodes).is_err());
+        assert_eq!(render_text(&nodes), "preservado");
+    }
 
     #[test]
     fn inline_scripts_mutate_rust_nodes_and_order_click_listeners() {

@@ -5,17 +5,27 @@
   <style>
     body { background-color: #eef3f8; padding: 20px; }
     h1 { color: #193f64; }
+    .pronto { color: #193f64; }
+    .contando { color: #146436; }
   </style>
 </head>
 <body>
   <h1>JavaScript local</h1>
-  <p id="status">Cliques-0</p>
+  <p id="status">Inicializando</p>
   <button type="button" id="counter">Contar clique</button>
   <script>
     let count = 0;
-    document.getElementById("counter").addEventListener("click", () => {
-      count += 1;
-      document.getElementById("status").textContent = "Cliques-" + count;
+    document.addEventListener("DOMContentLoaded", () => {
+      const status = document.getElementById("status");
+      status.textContent = "Cliques-0";
+      status.className = "pronto";
+      document.getElementById("counter").addEventListener("click", () => {
+        Promise.resolve().then(() => {
+          count += 1;
+          status.textContent = "Cliques-" + count;
+          status.className = "contando";
+        });
+      });
     });
   </script>
 </body>
