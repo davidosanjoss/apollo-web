@@ -12,7 +12,7 @@ use assets::MAX_TOTAL_IMAGE_BYTES;
 use assets::{Assets, Bitmap};
 
 use crate::{Node, html_space};
-use css::{Align, Display, Element, Style, Stylesheet};
+use css::{Align, Display, Element, Position, Style, Stylesheet, grid};
 
 pub const MAX_SCRIPT_TIMER_DELAY_MS: u32 = 60_000;
 
@@ -285,6 +285,9 @@ pub fn layout_with_assets(
         form: None,
         scripting: assets.scripting,
         ancestors: Vec::new(),
+        containers: Vec::new(),
+        viewport: width.clamp(1, 8192),
+        absolute_depth: 0,
     };
     let mut line = Line::new(0, width.clamp(1, 8192));
     state.nodes(nodes, Style::default(), None, &mut line);
@@ -340,6 +343,19 @@ struct Layout<'a, 'nodes, F> {
     form: Option<usize>,
     scripting: bool,
     ancestors: Vec<Element<'nodes>>,
+    /// Boxes of positioned ancestors, for `position: absolute` descendants.
+    containers: Vec<Container>,
+    viewport: i32,
+    /// Nesting of absolute boxes, bounded so overlays inside overlays stop.
+    absolute_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Container {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: Option<i32>,
 }
 
 impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
@@ -388,11 +404,7 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
         for node in nodes {
             match node {
                 Node::Text(text) => self.text(text, inherited, link, line),
-                Node::Element {
-                    name,
-                    attrs,
-                    children,
-                } => {
+                Node::Element { name, attrs, .. } => {
                     let element = Element {
                         name,
                         attrs,
@@ -405,126 +417,188 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
                     ) {
                         continue;
                     }
-                    let mut style = self.sheet.style(element, &self.ancestors, inherited);
+                    let style = self.sheet.style(element, &self.ancestors, inherited);
                     if style.display == Display::None {
                         continue;
                     }
-                    if name == "br" {
-                        let height = style
-                            .line_height
-                            .map_or(line_height(style.size), |value| value.resolve(style.size));
-                        line.height = line.height.max(height);
-                        self.finish_line(line);
-                        continue;
-                    }
-
-                    let link = if name == "a"
-                        && let Some(href) = css::attr(attrs, "href")
-                    {
-                        let index = self.page.links.len();
-                        self.page.links.push(href.to_owned());
-                        Some(index)
-                    } else {
-                        link
-                    };
-
-                    if name == "svg" {
-                        if let Some(bitmap) = svg::key(node)
-                            .and_then(|key| self.image_keys.get(&key))
-                            .copied()
-                            && bitmap < self.page.images.len()
-                        {
-                            // The bitmap is rasterized at twice the CSS size for sharpness.
-                            let (width, height) = svg::size(attrs);
-                            let mut style = style;
-                            if style.width.is_none() {
-                                style.width = Some(css::Width::Pixels(width));
-                                if style.height.is_none() {
-                                    style.height = Some(height);
-                                }
-                            }
-                            self.image(bitmap, style, link, line);
-                        }
-                        continue;
-                    }
-
-                    if name == "img" {
-                        if let Some(bitmap) = assets::image_source(attrs)
-                            .and_then(|src| self.image_keys.get(src))
-                            .copied()
-                            && bitmap < self.page.images.len()
-                        {
-                            // HTML width and height act as presentational hints.
-                            let mut style = style;
-                            let hint = |name| {
-                                css::attr(attrs, name)
-                                    .and_then(|value| value.trim().parse::<i32>().ok())
-                                    .filter(|value| (1..=8192).contains(value))
-                            };
-                            if style.width.is_none()
-                                && let Some(width) = hint("width")
-                            {
-                                style.width = Some(css::Width::Pixels(width));
-                                if style.height.is_none() {
-                                    style.height = hint("height");
-                                }
-                            }
-                            self.image(bitmap, style, link, line);
-                        } else if let Some(alt) = css::attr(attrs, "alt") {
-                            self.text(alt, style, link, line);
-                        }
-                        continue;
-                    }
-
-                    if self.scripting
-                        && name == "button"
-                        && self.page.controls.len() < MAX_CONTROLS
-                        && let Some(control) = Control::script_button(attrs, children)
-                    {
-                        self.control(control, line);
-                        continue;
-                    }
-                    if let Some(form) = self.form
-                        && matches!(name.as_str(), "input" | "button")
-                        && self.page.controls.len() < MAX_CONTROLS
-                        && let Some(control) = Control::from_node(form, name, attrs, children)
-                    {
-                        self.control(control, line);
-                        continue;
-                    }
-                    let previous_form = self.form;
-                    if name == "form" {
-                        self.form = None;
-                        let action = css::attr(attrs, "action").unwrap_or_default();
-                        if self.page.forms.len() < MAX_CONTROLS
-                            && action.len() <= 8192
-                            && css::attr(attrs, "method")
-                                .is_none_or(|method| method.eq_ignore_ascii_case("get"))
-                        {
-                            self.form = Some(self.page.forms.len());
-                            self.page.forms.push(Form {
-                                action: action.to_owned(),
-                            });
-                        }
-                    }
-                    if row_item {
-                        if style.display == Display::Inline {
-                            style.display = Display::Block;
-                        }
-                        style.width = None;
-                        style.max_width = None;
-                    }
-                    self.ancestors.push(element);
-                    if matches!(style.display, Display::Block | Display::Flex) {
-                        self.block(children, style, link, line);
-                    } else {
-                        self.nodes(children, style, link, line);
-                    }
-                    self.ancestors.pop();
-                    self.form = previous_form;
+                    self.positioned(node, element, style, link, line, row_item);
                 }
             }
         }
+    }
+
+    /// Lays out one element whose style is known, positioning it first when
+    /// it is absolute or relative.
+    fn positioned(
+        &mut self,
+        node: &'nodes Node,
+        element: Element<'nodes>,
+        style: Style,
+        link: Option<usize>,
+        line: &mut Line,
+        row_item: bool,
+    ) {
+        match style.position {
+            Position::Absolute => self.absolute(node, element, style, link, line),
+            Position::Relative if style.inset.iter().any(Option::is_some) => {
+                let start = self.page.commands.len();
+                self.element(node, element, style, link, line, row_item);
+                let container = self.container();
+                let [top, right, bottom, left] = style.inset;
+                let dx = match (left, right) {
+                    (Some(left), _) => left.resolve(container.width),
+                    (None, Some(right)) => -right.resolve(container.width),
+                    _ => 0,
+                };
+                let height = container.height.unwrap_or(0);
+                let dy = match (top, bottom) {
+                    (Some(top), _) => top.resolve(height),
+                    (None, Some(bottom)) => -bottom.resolve(height),
+                    _ => 0,
+                };
+                self.shift(start, dx, dy);
+            }
+            _ => self.element(node, element, style, link, line, row_item),
+        }
+    }
+
+    fn element(
+        &mut self,
+        node: &'nodes Node,
+        element: Element<'nodes>,
+        mut style: Style,
+        link: Option<usize>,
+        line: &mut Line,
+        row_item: bool,
+    ) {
+        let Node::Element {
+            name,
+            attrs,
+            children,
+        } = node
+        else {
+            return;
+        };
+        if name == "br" {
+            let height = style
+                .line_height
+                .map_or(line_height(style.size), |value| value.resolve(style.size));
+            line.height = line.height.max(height);
+            self.finish_line(line);
+            return;
+        }
+
+        let link = if name == "a"
+            && let Some(href) = css::attr(attrs, "href")
+        {
+            let index = self.page.links.len();
+            self.page.links.push(href.to_owned());
+            Some(index)
+        } else {
+            link
+        };
+
+        if name == "svg" {
+            if let Some(bitmap) = svg::key(node)
+                .and_then(|key| self.image_keys.get(&key))
+                .copied()
+                && bitmap < self.page.images.len()
+            {
+                // The bitmap is rasterized at twice the CSS size for sharpness.
+                let (width, height) = svg::size(attrs);
+                let mut style = style;
+                if style.width.is_none() {
+                    style.width = Some(css::Width::Pixels(width));
+                    if style.height.is_none() {
+                        style.height = Some(height);
+                    }
+                }
+                self.image(bitmap, style, link, line);
+            }
+            return;
+        }
+
+        if name == "img" {
+            // HTML width and height act as presentational hints.
+            let hint = |name| {
+                css::attr(attrs, name)
+                    .and_then(|value| value.trim().parse::<i32>().ok())
+                    .filter(|value| (1..=8192).contains(value))
+            };
+            if let Some(bitmap) = assets::image_source(attrs)
+                .and_then(|src| self.image_keys.get(src))
+                .copied()
+                && bitmap < self.page.images.len()
+            {
+                let mut style = style;
+                if style.width.is_none()
+                    && let Some(width) = hint("width")
+                {
+                    style.width = Some(css::Width::Pixels(width));
+                    if style.height.is_none() {
+                        style.height = hint("height");
+                    }
+                }
+                self.image(bitmap, style, link, line);
+            } else if let (Some(width), Some(height)) = (hint("width"), hint("height")) {
+                // A sized image that did not load (over the page budget, or
+                // refused) keeps its box, as the site's own placeholder would.
+                self.placeholder(style, width, height, line);
+            } else if let Some(alt) = css::attr(attrs, "alt") {
+                self.text(alt, style, link, line);
+            }
+            return;
+        }
+
+        if self.scripting
+            && name == "button"
+            && self.page.controls.len() < MAX_CONTROLS
+            && let Some(control) = Control::script_button(attrs, children)
+        {
+            self.control(control, line);
+            return;
+        }
+        if let Some(form) = self.form
+            && matches!(name.as_str(), "input" | "button")
+            && self.page.controls.len() < MAX_CONTROLS
+            && let Some(control) = Control::from_node(form, name, attrs, children)
+        {
+            self.control(control, line);
+            return;
+        }
+        let previous_form = self.form;
+        if name == "form" {
+            self.form = None;
+            let action = css::attr(attrs, "action").unwrap_or_default();
+            if self.page.forms.len() < MAX_CONTROLS
+                && action.len() <= 8192
+                && css::attr(attrs, "method")
+                    .is_none_or(|method| method.eq_ignore_ascii_case("get"))
+            {
+                self.form = Some(self.page.forms.len());
+                self.page.forms.push(Form {
+                    action: action.to_owned(),
+                });
+            }
+        }
+        if row_item {
+            if style.display == Display::Inline {
+                style.display = Display::Block;
+            }
+            style.width = None;
+            style.max_width = None;
+        }
+        self.ancestors.push(element);
+        if matches!(
+            style.display,
+            Display::Block | Display::Flex | Display::Grid
+        ) {
+            self.block(children, style, link, line);
+        } else {
+            self.nodes(children, style, link, line);
+        }
+        self.ancestors.pop();
+        self.form = previous_form;
     }
 
     fn advance(&mut self, height: i32) {
@@ -576,11 +650,30 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
         let content_left = x + pad_left;
         let mut inner = Line::new(content_left, (x + width - pad_right).max(content_left));
         self.advance(pad_top);
-        if style.display == Display::Flex {
-            self.flex(nodes, style, link, &mut inner);
-        } else {
-            self.nodes(nodes, style, link, &mut inner);
-            self.finish_line(&mut inner);
+        let positioned = style.position != Position::Static;
+        if positioned {
+            let height = match style.height {
+                Some(height) if style.border_box => Some(height),
+                Some(height) => Some(height + pad_top + pad_bottom),
+                None => None,
+            };
+            self.containers.push(Container {
+                x,
+                y: bounds.y,
+                width,
+                height,
+            });
+        }
+        match style.display {
+            Display::Flex => self.flex(nodes, style, link, &mut inner),
+            Display::Grid => self.grid(nodes, style, link, &mut inner),
+            _ => {
+                self.nodes(nodes, style, link, &mut inner);
+                self.finish_line(&mut inner);
+            }
+        }
+        if positioned {
+            self.containers.pop();
         }
 
         let padding = pad_top + pad_bottom;
@@ -665,6 +758,11 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
                     {
                         continue;
                     }
+                    // Absolute children leave the row and take no slot.
+                    if item_style.position == Position::Absolute {
+                        self.absolute(node, element, item_style, link, line);
+                        continue;
+                    }
                     (item_style, element.first_child)
                 }
                 // Anonymous text items keep the inherited font, so they are
@@ -687,7 +785,13 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
             } else {
                 self.flex_basis(node, item_style, available)
             };
-            items.push((node, first, basis, item_style.flex_grow));
+            items.push((
+                node,
+                first,
+                basis,
+                item_style.flex_grow,
+                item_style.width.is_some(),
+            ));
         }
         let count = items.len() as i32;
         if count == 0 {
@@ -695,13 +799,19 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
         }
         let top = self.y;
         let mut bottom = top;
-        let gap = if style.flex_column || count == 1 {
+        let gap = if style.flex_column {
+            style.row_gap.unwrap_or(style.gap)
+        } else if count == 1 {
             style.gap
         } else {
             style.gap.min(available / (count - 1))
         };
         let fits = i64::from((available - gap * (count - 1)).max(0));
         let total = items.iter().map(|item| i64::from(item.2)).sum::<i64>();
+        if style.clip && !style.flex_column && total > fits {
+            self.clipped_row(items, style, link, line, gap);
+            return;
+        }
         let growth = items.iter().map(|item| i64::from(item.3)).sum::<i64>();
         let mut basis_used = 0i64;
         let mut growth_used = 0i64;
@@ -714,7 +824,7 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
                 basis as i32
             }
         };
-        for (index, (node, first_child, basis, grow)) in items.into_iter().enumerate() {
+        for (index, (node, first_child, basis, grow, _)) in items.into_iter().enumerate() {
             let mut item = if style.flex_column {
                 if index != 0 {
                     self.advance(gap);
@@ -738,6 +848,340 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
             );
             self.finish_line(&mut item);
             bottom = bottom.max(self.y);
+        }
+        self.y = bottom;
+    }
+
+    fn container(&self) -> Container {
+        self.containers.last().copied().unwrap_or(Container {
+            x: 0,
+            y: 0,
+            width: self.viewport,
+            height: None,
+        })
+    }
+
+    /// Moves the commands painted since `start`, unless that would push one
+    /// off the page.
+    fn shift(&mut self, start: usize, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        fn bounds(command: &mut Paint) -> &mut Rect {
+            match command {
+                Paint::Fill(bounds, _)
+                | Paint::Text { bounds, .. }
+                | Paint::Image { bounds, .. }
+                | Paint::Control { bounds, .. } => bounds,
+            }
+        }
+        let fits = self.page.commands[start..].iter_mut().all(|command| {
+            let rect = bounds(command);
+            rect.x + dx >= 0
+                && rect.y + dy >= 0
+                && rect.y + dy + rect.height <= MAX_LAYOUT_EXTENT
+                && rect.x + dx + rect.width <= MAX_LAYOUT_EXTENT
+        });
+        if fits {
+            for command in &mut self.page.commands[start..] {
+                let rect = bounds(command);
+                rect.x += dx;
+                rect.y += dy;
+            }
+        }
+    }
+
+    /// `position: absolute`: the box leaves the flow and sits against its
+    /// nearest positioned ancestor. Boxes placed off the page or squeezed to
+    /// one pixel are the usual "visually hidden" patterns and are skipped.
+    fn absolute(
+        &mut self,
+        node: &'nodes Node,
+        element: Element<'nodes>,
+        mut style: Style,
+        link: Option<usize>,
+        line: &Line,
+    ) {
+        if self.absolute_depth >= 4 {
+            return;
+        }
+        let container = self.container();
+        let [top, right, bottom, left] = style.inset;
+        let height = container.height.unwrap_or(0);
+        let horizontal = style.padding[1] + style.padding[3] + style.border[1] + style.border[3];
+        let width = if let Some(width) = style.width {
+            let width = width.resolve(container.width);
+            if style.border_box {
+                width.max(horizontal)
+            } else {
+                width + horizontal
+            }
+        } else if let (Some(left), Some(right)) = (left, right) {
+            container.width - left.resolve(container.width) - right.resolve(container.width)
+        } else {
+            // Shrink to fit, like a float.
+            self.flex_basis(node, style, container.width)
+                .min(container.width)
+        };
+        let squeezed = width <= 1 || style.height.is_some_and(|height| height <= 1);
+        let x = match (left, right) {
+            (Some(left), _) => container.x + left.resolve(container.width),
+            (None, Some(right)) => {
+                container.x + container.width - right.resolve(container.width) - width
+            }
+            _ => line.x,
+        };
+        let y = match (top, bottom) {
+            (Some(top), _) => container.y + top.resolve(height),
+            _ => self.y,
+        };
+        if squeezed || x < 0 || y < 0 || x >= self.viewport || width > 8192 {
+            return;
+        }
+        style.position = Position::Relative;
+        style.inset = [None; 4];
+        style.width = Some(css::Width::Pixels(width));
+        style.border_box = true;
+        style.max_width = None;
+        style.margin = [Some(0); 4];
+        if style.display == Display::Inline {
+            style.display = Display::Block;
+        }
+        let saved = self.y;
+        let start = self.page.commands.len();
+        self.y = y;
+        self.absolute_depth += 1;
+        let mut own = Line::new(x, x + width);
+        self.element(node, element, style, link, &mut own, false);
+        self.finish_line(&mut own);
+        self.absolute_depth -= 1;
+        // With only `bottom`, the box ends that far above the container's
+        // end. Without a declared height, the container ends where its
+        // content painted so far ends, as with captions over a photo.
+        if top.is_none()
+            && let Some(bottom) = bottom
+        {
+            let end = match container.height {
+                Some(height) => container.y + height - bottom.resolve(height),
+                None => saved - bottom.resolve(0),
+            };
+            let box_height = self.y - y;
+            if end - box_height >= container.y {
+                self.shift(start, 0, end - self.y);
+            }
+        }
+        self.y = saved;
+    }
+
+    /// CSS Grid: items fill columns row by row, or go where `grid-column`,
+    /// `grid-row` or `grid-area` say. Each row is as tall as its tallest item.
+    fn grid(&mut self, nodes: &'nodes [Node], style: Style, link: Option<usize>, line: &mut Line) {
+        const MAX_ITEMS: usize = 512;
+        let available = (line.right - line.left).max(0);
+        let gap = style.gap.min(available / 2);
+        let row_gap = style.row_gap.unwrap_or(style.gap);
+        let tracks = match (style.grid_columns, style.grid_areas) {
+            (Some(tracks), _) => tracks.expand(available, gap),
+            (None, Some(areas)) => {
+                vec![grid::Track::Fraction(100); usize::from(areas.columns.max(1))]
+            }
+            (None, None) => vec![grid::Track::Fraction(100)],
+        };
+        let count = tracks.len().max(1);
+        let mut first_child = true;
+        // (node, style, first child, row, column, row span, column span)
+        let mut items = Vec::new();
+        let mut taken: Vec<Vec<bool>> = Vec::new();
+        let mut cursor = (0usize, 0usize);
+        for node in nodes {
+            if items.len() == MAX_ITEMS {
+                break;
+            }
+            let (item_style, first) = match node {
+                Node::Text(text) if text.trim_matches(html_space).is_empty() => continue,
+                Node::Element { name, attrs, .. } => {
+                    let element = Element {
+                        name,
+                        attrs,
+                        first_child,
+                    };
+                    first_child = false;
+                    if matches!(
+                        name.as_str(),
+                        "head" | "style" | "script" | "template" | "title"
+                    ) {
+                        continue;
+                    }
+                    let item_style = self.sheet.style(element, &self.ancestors, style);
+                    if item_style.display == Display::None {
+                        continue;
+                    }
+                    if item_style.position == Position::Absolute {
+                        self.absolute(node, element, item_style, link, line);
+                        continue;
+                    }
+                    (item_style, element.first_child)
+                }
+                Node::Text(_) => (style, first_child),
+            };
+            let area = style
+                .grid_areas
+                .zip((item_style.grid_area != 0).then_some(item_style.grid_area))
+                .and_then(|(areas, key)| areas.find(key));
+            let (row, row_span, column, column_span) = if let Some(area) = area {
+                (
+                    Some(area.0),
+                    area.1,
+                    Some(area.2.min(count - 1)),
+                    area.3.min(count),
+                )
+            } else {
+                let (column, column_span) = item_style.grid_column.resolve(count);
+                let (row, row_span) = item_style.grid_row.resolve(64);
+                (row, row_span, column, column_span)
+            };
+            let column_span = column_span.min(count - column.unwrap_or(0));
+            let free = |taken: &Vec<Vec<bool>>, row: usize, column: usize| {
+                (row..row + row_span).all(|row| {
+                    (column..column + column_span)
+                        .all(|column| !taken.get(row).is_some_and(|cells| cells[column]))
+                })
+            };
+            let (row, column) = match (row, column) {
+                (Some(row), Some(column)) => (row, column),
+                (Some(row), None) => {
+                    let column = (0..=count - column_span)
+                        .find(|&column| free(&taken, row, column))
+                        .unwrap_or(0);
+                    (row, column)
+                }
+                (None, fixed) => {
+                    // Auto-placement moves forward through the rows.
+                    let (mut row, mut column) = cursor;
+                    loop {
+                        let candidate = fixed.unwrap_or(column);
+                        if fixed.is_some_and(|fixed| fixed < column) {
+                            row += 1;
+                            column = 0;
+                            continue;
+                        }
+                        if candidate + column_span <= count && free(&taken, row, candidate) {
+                            column = candidate;
+                            break;
+                        }
+                        column += 1;
+                        if column + column_span > count {
+                            row += 1;
+                            column = 0;
+                        }
+                        if row > MAX_ITEMS * 2 {
+                            break;
+                        }
+                    }
+                    cursor = (row, column + column_span);
+                    (row, column)
+                }
+            };
+            for cells_row in row..row + row_span {
+                while taken.len() <= cells_row {
+                    taken.push(vec![false; count]);
+                }
+                for cell in &mut taken[cells_row][column..column + column_span] {
+                    *cell = true;
+                }
+            }
+            items.push((node, item_style, first, row, column, row_span, column_span));
+        }
+        if items.is_empty() {
+            return;
+        }
+        // `auto` columns take the widest single-column item.
+        let mut content = vec![0; count];
+        for (index, track) in tracks.iter().enumerate() {
+            if *track == grid::Track::Auto {
+                for item in items.iter().filter(|item| item.4 == index && item.6 == 1) {
+                    let basis = self.flex_basis(item.0, item.1, available);
+                    content[index] = content[index].max(basis);
+                }
+            }
+        }
+        let widths = grid::columns(&tracks, available, gap, |index| content[index]);
+        let mut lefts = Vec::with_capacity(count);
+        let mut x = line.left;
+        for width in &widths {
+            lefts.push(x);
+            x += width + gap;
+        }
+        items.sort_by_key(|item| (item.3, item.4));
+        let rows = items.iter().map(|item| item.3 + item.5).max().unwrap_or(0);
+        let top = self.y;
+        let mut row_end = vec![top; rows];
+        let mut next = 0;
+        for row in 0..rows {
+            let row_top = if row == 0 {
+                top
+            } else {
+                (row_end[row - 1] + row_gap).min(MAX_LAYOUT_EXTENT)
+            };
+            row_end[row] = row_end[row].max(row_top);
+            while let Some(&(node, _, first, start, column, row_span, column_span)) =
+                items.get(next)
+                && start == row
+            {
+                next += 1;
+                let left = lefts[column];
+                let right = lefts[column + column_span - 1] + widths[column + column_span - 1];
+                self.y = row_top;
+                let mut cell = Line::new(left, right.max(left));
+                self.items(
+                    std::slice::from_ref(node),
+                    style,
+                    link,
+                    &mut cell,
+                    first,
+                    true,
+                );
+                self.finish_line(&mut cell);
+                let end = row + row_span - 1;
+                row_end[end] = row_end[end].max(self.y);
+            }
+        }
+        self.y = row_end.last().copied().unwrap_or(top);
+    }
+
+    /// A row with `overflow: hidden` whose items do not fit: a carousel or a
+    /// scrolling strip without its script. Items keep their size and those
+    /// past the edge stay hidden. Slides sized by their content, as script
+    /// carousels leave them, take the whole row, so the first one shows.
+    fn clipped_row(
+        &mut self,
+        items: Vec<(&'nodes Node, bool, i32, i32, bool)>,
+        style: Style,
+        link: Option<usize>,
+        line: &mut Line,
+        gap: i32,
+    ) {
+        let top = self.y;
+        let mut bottom = top;
+        let mut left = line.left;
+        for (node, first, basis, _, sized) in items {
+            if left >= line.right {
+                break;
+            }
+            let width = if sized { basis } else { line.right - left };
+            self.y = top;
+            let mut item = Line::new(left, (left + width).min(line.right));
+            self.items(
+                std::slice::from_ref(node),
+                style,
+                link,
+                &mut item,
+                first,
+                true,
+            );
+            self.finish_line(&mut item);
+            bottom = bottom.max(self.y);
+            left += width + gap;
         }
         self.y = bottom;
     }
@@ -887,6 +1331,36 @@ impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
         }
     }
 
+    fn placeholder(&mut self, style: Style, width: i32, height: i32, line: &mut Line) {
+        let available = (line.right - line.left).max(1);
+        let wanted = style
+            .width
+            .map_or(width, |value| value.resolve(available))
+            .max(1);
+        let shown = wanted.min(available);
+        let height = style.height.unwrap_or(height);
+        let height =
+            (i64::from(height) * i64::from(shown) / i64::from(wanted)).clamp(1, 8192) as i32;
+        if style.display == Display::Block || line.x > line.left && shown > line.right - line.x {
+            self.finish_line(line);
+        }
+        self.page.commands.push(Paint::Fill(
+            Rect {
+                x: line.x,
+                y: self.y,
+                width: shown,
+                height,
+            },
+            Color(220, 220, 220),
+        ));
+        line.x = (line.x + shown).min(line.right);
+        line.height = line.height.max(height);
+        line.pending_space = false;
+        if style.display == Display::Block {
+            self.finish_line(line);
+        }
+    }
+
     fn text(&mut self, mut text: &str, style: Style, link: Option<usize>, line: &mut Line) {
         while !text.is_empty() {
             let trimmed = text.trim_start_matches(html_space);
@@ -1016,6 +1490,101 @@ mod tests {
         );
         let tight_texts = super::tests::texts(&tight);
         assert_eq!((tight_texts[0].1.y, tight_texts[1].1.y), (0, 12));
+    }
+
+    fn position(page: &Page, word: &str) -> (i32, i32) {
+        let bounds = texts(page)
+            .into_iter()
+            .find(|text| text.0 == word)
+            .unwrap_or_else(|| panic!("{word} missing"))
+            .1;
+        (bounds.x, bounds.y)
+    }
+
+    #[test]
+    fn grid_places_items_in_columns_rows_and_areas() {
+        let page = page(
+            "<style>.g{display:grid;grid-template-columns:100px 1fr;gap:10px 20px}\
+             .w{grid-column:1/-1}</style>\
+             <div class=g><p style=margin:0>a</p><p style=margin:0>b</p>\
+             <p class=w style=margin:0>c</p><p style=margin:0>d</p></div>",
+            300,
+        );
+        assert_eq!(position(&page, "a"), (0, 0));
+        assert_eq!(position(&page, "b"), (120, 0));
+        let (x, y) = position(&page, "c");
+        assert_eq!(x, 0);
+        assert!(y > 10, "row gap: {y}");
+        assert!(position(&page, "d").1 > y);
+
+        let areas = super::tests::page(
+            "<style>.g{display:grid;grid-template-areas:'a a' 'b c'}\
+             .x{grid-area:a}.y{grid-area:c}</style>\
+             <div class=g><span class=y>y</span><span class=x>x</span><span>z</span></div>",
+            200,
+        );
+        assert_eq!(position(&areas, "x"), (0, 0));
+        let (yx, yy) = position(&areas, "y");
+        assert_eq!(yx, 100);
+        // The unnamed item fills the free cell left of `c`.
+        assert_eq!(position(&areas, "z"), (0, yy));
+    }
+
+    #[test]
+    fn absolute_boxes_leave_the_flow_and_hidden_ones_are_skipped() {
+        let page = page(
+            "<div style='position:relative;height:100px;margin:0'>\
+             <span style='position:absolute;right:0;bottom:0;width:20px'>fim</span>\
+             <span style='position:absolute;left:-9999px'>oculto</span>\
+             <span style='position:absolute;width:1px;height:1px;overflow:hidden'>leitor</span>\
+             <p style=margin:0>fluxo</p></div>",
+            200,
+        );
+        // Out of flow: the paragraph starts at the top of the container.
+        assert_eq!(position(&page, "fluxo"), (0, 0));
+        let (x, y) = position(&page, "fim");
+        assert_eq!(x, 200 - 20);
+        assert!(y > 50, "bottom-aligned: {y}");
+        assert!(
+            texts(&page)
+                .iter()
+                .all(|text| text.0 != "oculto" && text.0 != "leitor")
+        );
+        assert!(page.validate());
+    }
+
+    #[test]
+    fn clipped_rows_that_overflow_show_only_what_fits() {
+        let slides = "<ul style='display:flex;overflow:hidden;margin:0;padding:0'>\
+            <li>primeiro slide com um titulo longo</li><li>segundo slide com outro titulo</li></ul>";
+        let page = page(slides, 200);
+        let words: Vec<&str> = texts(&page).into_iter().map(|text| text.0).collect();
+        assert!(
+            words.contains(&"primeiro") && !words.contains(&"segundo"),
+            "{words:?}"
+        );
+        // The same row with room for both keeps both.
+        let fitting = super::tests::page(
+            &slides
+                .replace("titulo longo", "x")
+                .replace("com outro titulo", ""),
+            400,
+        );
+        let words: Vec<&str> = texts(&fitting).into_iter().map(|text| text.0).collect();
+        assert!(
+            words.contains(&"primeiro") && words.contains(&"segundo"),
+            "{words:?}"
+        );
+    }
+
+    #[test]
+    fn relative_offsets_move_the_box_without_moving_the_flow() {
+        let page = page(
+            "<p style='position:relative;top:5px;left:10px;margin:0'>um</p><p style=margin:0>dois</p>",
+            200,
+        );
+        assert_eq!(position(&page, "um"), (10, 5));
+        assert_eq!(position(&page, "dois").1, line_height(16));
     }
 
     #[test]

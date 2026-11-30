@@ -2,13 +2,15 @@ use super::Color;
 use crate::{Node, html_space, is_block};
 use std::collections::HashMap;
 
+pub(super) mod grid;
 pub(super) mod selector;
+use grid::{Areas, Placement, Tracks};
 pub(super) use selector::Element;
 use selector::{Key, Selector};
 
 /// Selectors kept after parsing; large news portals ship a few thousand.
 const MAX_RULES: usize = 8192;
-const PROPERTY_COUNT: usize = 35;
+const PROPERTY_COUNT: usize = 47;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -80,6 +82,15 @@ pub(super) enum Display {
     Inline,
     Block,
     Flex,
+    Grid,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Position {
+    #[default]
+    Static,
+    Relative,
+    Absolute,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +125,19 @@ pub(super) struct Style {
     pub(super) border: [i32; 4],
     /// Border colors per side; `None` uses the text color.
     pub(super) border_color: [Option<Color>; 4],
+    pub(super) position: Position,
+    /// `top`, `right`, `bottom` and `left`; pixels may be negative.
+    pub(super) inset: [Option<Width>; 4],
+    pub(super) row_gap: Option<i32>,
+    pub(super) grid_columns: Option<Tracks>,
+    pub(super) grid_areas: Option<Areas>,
+    pub(super) grid_column: Placement,
+    pub(super) grid_row: Placement,
+    /// Hash of the `grid-area` name; zero when unnamed.
+    pub(super) grid_area: u32,
+    /// `overflow: hidden`. Rows that clip are carousels: their items keep
+    /// their size and those past the edge are not drawn.
+    pub(super) clip: bool,
 }
 
 impl Default for Style {
@@ -142,6 +166,15 @@ impl Default for Style {
             line_height: None,
             border: [0; 4],
             border_color: [None; 4],
+            position: Position::Static,
+            inset: [None; 4],
+            row_gap: None,
+            grid_columns: None,
+            grid_areas: None,
+            grid_column: Placement::default(),
+            grid_row: Placement::default(),
+            grid_area: 0,
+            clip: false,
         }
     }
 }
@@ -171,6 +204,15 @@ enum Property {
     LineHeight(Option<LineHeight>),
     BorderWidth(Side, i32),
     BorderColor(Side, Option<Color>),
+    Position(Position),
+    Inset(Side, Option<Width>),
+    RowGap(Option<i32>),
+    GridColumns(Option<Tracks>),
+    GridAreas(Option<Areas>),
+    GridColumn(Placement),
+    GridRow(Placement),
+    GridArea(u32),
+    Clip(bool),
 }
 
 impl Property {
@@ -199,6 +241,15 @@ impl Property {
             Self::LineHeight(_) => 26,
             Self::BorderWidth(side, _) => 27 + side as usize,
             Self::BorderColor(side, _) => 31 + side as usize,
+            Self::Position(_) => 35,
+            Self::Inset(side, _) => 36 + side as usize,
+            Self::RowGap(_) => 40,
+            Self::GridColumns(_) => 41,
+            Self::GridAreas(_) => 42,
+            Self::GridColumn(_) => 43,
+            Self::GridRow(_) => 44,
+            Self::GridArea(_) => 45,
+            Self::Clip(_) => 46,
         }
     }
 
@@ -227,6 +278,15 @@ impl Property {
             Self::LineHeight(value) => style.line_height = value,
             Self::BorderWidth(side, value) => style.border[side as usize] = value,
             Self::BorderColor(side, value) => style.border_color[side as usize] = value,
+            Self::Position(value) => style.position = value,
+            Self::Inset(side, value) => style.inset[side as usize] = value,
+            Self::RowGap(value) => style.row_gap = value,
+            Self::GridColumns(value) => style.grid_columns = value,
+            Self::GridAreas(value) => style.grid_areas = value,
+            Self::GridColumn(value) => style.grid_column = value,
+            Self::GridRow(value) => style.grid_row = value,
+            Self::GridArea(value) => style.grid_area = value,
+            Self::Clip(value) => style.clip = value,
         }
     }
 }
@@ -240,7 +300,8 @@ pub(super) fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a 
 
 struct Rule {
     selector: Selector,
-    declarations: [Option<Property>; PROPERTY_COUNT],
+    /// Only the properties the rule sets, shared by its comma-separated selectors.
+    declarations: std::rc::Rc<[Property]>,
 }
 
 #[derive(Default)]
@@ -276,7 +337,8 @@ impl Stylesheet {
             for property in declarations(&body, viewport) {
                 properties[property.index()] = Some(property);
             }
-            if properties.iter().all(Option::is_none) {
+            let properties: std::rc::Rc<[Property]> = properties.into_iter().flatten().collect();
+            if properties.is_empty() {
                 continue;
             }
             for selector in selectors.split(',') {
@@ -286,7 +348,7 @@ impl Stylesheet {
                 if let Some(selector) = Selector::parse(selector) {
                     sheet.rules.push(Rule {
                         selector,
-                        declarations: properties,
+                        declarations: properties.clone(),
                     });
                 }
             }
@@ -374,7 +436,7 @@ impl Stylesheet {
             .map(|index| &self.rules[index as usize])
         {
             if rule.selector.matches(element, ancestors) {
-                for property in rule.declarations.iter().flatten() {
+                for property in rule.declarations.iter() {
                     property.apply(&mut style);
                 }
             }
@@ -689,7 +751,8 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
     };
     let property = match name {
         "display" => Property::Display(match value {
-            "block" | "list-item" | "table" | "grid" | "flow-root" => Display::Block,
+            "block" | "list-item" | "table" | "flow-root" => Display::Block,
+            "grid" | "inline-grid" => Display::Grid,
             "inline" | "inline-block" => Display::Inline,
             "none" => Display::None,
             "flex" | "inline-flex" => Display::Flex,
@@ -703,7 +766,71 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
                 None => value.parse::<f32>().ok()?,
             } < 0.05,
         ),
-        "position" => Property::Fixed(value == "fixed"),
+        "position" => {
+            return Some([
+                Some(Property::Fixed(value == "fixed")),
+                Some(Property::Position(match value {
+                    "relative" | "sticky" | "-webkit-sticky" => Position::Relative,
+                    "absolute" => Position::Absolute,
+                    _ => Position::Static,
+                })),
+                None,
+                None,
+            ]);
+        }
+        "top" | "right" | "bottom" | "left" => {
+            Property::Inset(Side::parse(name)?, inset(value, viewport)?)
+        }
+        "inset" => {
+            let sides = shorthand(value, |value| inset(value, viewport))?;
+            return Some(std::array::from_fn(|i| {
+                Some(Property::Inset(Side::ALL[i], sides[i]))
+            }));
+        }
+        "overflow" | "overflow-x" => Property::Clip(matches!(
+            value.split_ascii_whitespace().next()?,
+            "hidden" | "clip" | "scroll" | "auto"
+        )),
+        "grid-template-columns" if value == "none" => Property::GridColumns(None),
+        "grid-template-columns" => Property::GridColumns(Some(Tracks::parse(value, |part| {
+            length(part, viewport, 16)
+        })?)),
+        "grid-template-areas" if value == "none" => Property::GridAreas(None),
+        "grid-template-areas" => Property::GridAreas(Some(Areas::parse(value)?)),
+        "grid-column" => Property::GridColumn(Placement::parse(value)?),
+        "grid-row" => Property::GridRow(Placement::parse(value)?),
+        "grid-column-start" => Property::GridColumn(Placement::parse(value)?),
+        "grid-area" if value.contains('/') => {
+            // `row-start / column-start / row-end / column-end`
+            let parts: Vec<&str> = value.split('/').map(str::trim).collect();
+            let pair = |start: Option<&&str>, end: Option<&&str>| {
+                Placement::parse(&format!(
+                    "{} / {}",
+                    start.copied().unwrap_or("auto"),
+                    end.copied().unwrap_or("auto")
+                ))
+            };
+            return Some([
+                Some(Property::GridRow(pair(parts.first(), parts.get(2))?)),
+                Some(Property::GridColumn(pair(parts.get(1), parts.get(3))?)),
+                None,
+                None,
+            ]);
+        }
+        "grid-area" if value == "auto" => Property::GridArea(0),
+        "grid-area" => Property::GridArea(grid::area_key(value)),
+        "row-gap" | "grid-row-gap" => Property::RowGap(Some(px(value, 0, 256)?)),
+        "gap" | "grid-gap" => {
+            let mut parts = value.split_ascii_whitespace();
+            let row = px(parts.next()?, 0, 256)?;
+            let column = parts.next().map_or(Some(row), |part| px(part, 0, 256))?;
+            return Some([
+                Some(Property::RowGap(Some(row))),
+                Some(Property::Gap(column)),
+                None,
+                None,
+            ]);
+        }
         "font-weight" => Property::Bold(match value {
             "bold" | "bolder" => true,
             "normal" | "lighter" => false,
@@ -772,7 +899,7 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
             ]);
         }
         "flex-grow" => Property::FlexGrow(growth(value)?),
-        "gap" | "column-gap" => Property::Gap(px(value.split_ascii_whitespace().last()?, 0, 256)?),
+        "column-gap" | "grid-column-gap" => Property::Gap(px(value, 0, 256)?),
         "flex-direction" if value.starts_with("row") => Property::FlexColumn(false),
         "flex-direction" if value.starts_with("column") => Property::FlexColumn(true),
         "width" if value == "auto" => Property::Width(None),
@@ -831,6 +958,21 @@ fn margin(value: &str, viewport: i32) -> Option<Option<i32>> {
         // Negative margins are not supported; clamp them to zero.
         length(value, viewport, 16).map(|number| Some(number.clamp(0, 256)))
     }
+}
+
+/// `top`, `left` and friends: `auto`, a length that may be negative, or a
+/// percentage of the containing block.
+fn inset(value: &str, viewport: i32) -> Option<Option<Width>> {
+    if value == "auto" {
+        return Some(None);
+    }
+    if let Some(percent) = value.strip_suffix('%') {
+        let percent: f32 = percent.parse().ok()?;
+        return (-1000.0..=1000.0)
+            .contains(&percent)
+            .then_some(Some(Width::Percent(percent as i32)));
+    }
+    length(value, viewport, 16).map(|pixels| Some(Width::Pixels(pixels)))
 }
 
 fn growth(value: &str) -> Option<i32> {
