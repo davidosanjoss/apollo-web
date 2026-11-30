@@ -684,13 +684,20 @@ mod tests {
             .parse(&format!("http://{}/", listener.local_addr().unwrap()))
             .unwrap();
         let server = thread::spawn(move || {
-            for (expected, expected_cookie, reply) in responses {
+            // Subresources arrive in parallel, so each request is matched by
+            // path. Repeated paths are answered in the listed order.
+            let mut responses = responses;
+            while !responses.is_empty() {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                assert_eq!(line, format!("GET {expected} HTTP/1.1\r\n"));
+                let position = responses
+                    .iter()
+                    .position(|(path, ..)| line == format!("GET {path} HTTP/1.1\r\n"))
+                    .unwrap_or_else(|| panic!("unexpected request: {line:?}"));
+                let (_, expected_cookie, reply) = responses.remove(position);
                 let mut cookie = String::new();
                 loop {
                     line.clear();

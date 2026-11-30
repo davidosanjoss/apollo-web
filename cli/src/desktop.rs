@@ -1,4 +1,5 @@
 mod address;
+mod filters;
 mod library;
 mod workspaces;
 
@@ -99,6 +100,16 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 workspaces.record_visit(tab, url);
             }
         }
+        if let Some(filters) = workspaces.as_mut().and_then(|w| w.filters.as_mut())
+            && let Some(result) = filters.poll()
+        {
+            let browser = &mut tabs[active].browser;
+            match result {
+                Ok(notice) => browser.notice = Some(notice),
+                Err(error) => browser.message = Some(error),
+            }
+            changed = true;
+        }
         if let Some(workspaces) = &mut workspaces
             && (changed || last_sample.elapsed().as_secs() >= 1)
         {
@@ -134,6 +145,9 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                     width,
                     viewport as u32,
                 )?;
+                if let Some(filters) = &workspaces.filters {
+                    filters.draw(&mut canvas, &mut fonts)?;
+                }
             }
             address.draw(&mut canvas, &mut fonts, &tabs[active].browser, width)?;
             canvas.present();
@@ -157,6 +171,13 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         } else {
             events.wait_event()
         };
+        // The reminder takes Enter and Esc first, so Esc closes it instead of the window.
+        if let Some(filters) = workspaces.as_mut().and_then(|w| w.filters.as_mut())
+            && filters.handle(&event, width, height)
+        {
+            redraw = true;
+            continue;
+        }
         if address.handle(&event, &mut tabs[active].browser, &video, width as i32) {
             if let Some(workspaces) = &mut workspaces {
                 workspaces.close_library(&tabs[active]);
@@ -295,6 +316,8 @@ struct Browser {
     form_values: HashMap<usize, String>,
     scroll: i32,
     message: Option<String>,
+    /// Informational status, such as a finished filter update. Errors win.
+    notice: Option<String>,
     remote: Option<Remote>,
 }
 
@@ -313,6 +336,7 @@ impl Browser {
             form_values: HashMap::new(),
             scroll: 0,
             message: None,
+            notice: None,
             remote: None,
         })
     }
@@ -336,6 +360,7 @@ impl Browser {
             form_values: HashMap::new(),
             scroll: 0,
             message: None,
+            notice: None,
             remote: Some(Remote {
                 url,
                 renderer,
@@ -453,6 +478,9 @@ impl Browser {
                 }
                 if let Some(blocked) = result.blocked {
                     remote.blocked = blocked;
+                }
+                if !matches!(job.action, Action::Resize | Action::Script) {
+                    self.notice = None;
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);

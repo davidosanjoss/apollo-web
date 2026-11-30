@@ -121,7 +121,9 @@ As listas ficam em [`filters/`](filters/README.md), com regras de rede e de ocul
 cargo run --locked -p apollo-cli --features desktop -- update-filters
 ```
 
-O comando grava as listas compiladas em `~/.local/share/apollo-web/filters`, que têm prioridade sobre as embutidas. O navegador não atualiza as listas sozinho para não abrir conexões que o usuário não pediu.
+Na janela, o painel de recursos (`F2`) mostra há quantos dias as listas foram atualizadas e tem o botão **Atualizar listas** (ou `Ctrl+U` com o painel aberto). O download roda em segundo plano e a página seguinte já usa as listas novas. As listas ficam em `~/.local/share/apollo-web/filters` e têm prioridade sobre as embutidas.
+
+O navegador não atualiza as listas sozinho, para não abrir conexões que o usuário não pediu. Quando elas passam de 30 dias, um aviso aparece no canto inferior direito, sem bloquear a página, com **Atualizar agora** (`Enter`) e **Ignorar por 14 dias** (`Esc`). Para não incomodar, o aviso aparece no máximo uma vez por sessão, e a escolha de ignorar fica gravada no perfil.
 
 ## Bloqueio de rastreadores por lista local
 

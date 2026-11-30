@@ -1,4 +1,6 @@
-use super::{BAR_HEIGHT, Browser, Fonts, WINDOW_TITLE, library::Library, text};
+use super::{
+    BAR_HEIGHT, Browser, Fonts, WINDOW_TITLE, filters::FilterUpdates, library::Library, text,
+};
 use crate::{
     cache::{self, Cache},
     network::{Blocklist, Mode, Session, Shield},
@@ -20,7 +22,11 @@ use std::sync::Arc;
 const NAMES: [&str; 2] = ["Pessoal", "Trabalho"];
 const DIRECTORY_NAMES: [&str; 2] = ["pessoal", "trabalho"];
 const TAB_LIMIT: usize = 12;
-const PANEL_HEIGHT: i32 = 200;
+const PANEL_HEIGHT: i32 = 222;
+/// "Atualizar listas" button on the last line of the resources panel.
+fn filter_button() -> Rect {
+    Rect::new(12, BAR_HEIGHT + PANEL_HEIGHT - 30, 180, 24)
+}
 
 pub(super) struct Tab {
     pub(super) browser: Browser,
@@ -112,6 +118,8 @@ pub(super) struct Workspaces {
     pss: Option<u64>,
     system_limit: Option<u64>,
     disk: [Result<u64, String>; 2],
+    /// Filter list updates, available when the shield is active.
+    pub(super) filters: Option<FilterUpdates>,
 }
 
 impl Workspaces {
@@ -165,6 +173,7 @@ impl Workspaces {
             pss: resources::pss(),
             system_limit: resources::cgroup_limit(),
             disk: [Ok(0), Ok(0)],
+            filters: shield.map(FilterUpdates::new),
         })
     }
 
@@ -207,6 +216,22 @@ impl Workspaces {
         if self.libraries[tab.workspace].handle(event, &mut tab.browser, width) {
             self.panel = false;
             return true;
+        }
+        if self.panel
+            && let Some(filters) = &mut self.filters
+        {
+            let clicked = matches!(*event, Event::MouseButtonUp { x, y, .. }
+                if filter_button().contains_point((x, y)));
+            let shortcut = matches!(*event, Event::KeyDown {
+                keycode: Some(Keycode::U),
+                keymod,
+                repeat: false,
+                ..
+            } if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD));
+            if clicked || shortcut {
+                filters.start();
+                return true;
+            }
         }
         if self.panel
             && matches!(event, Event::MouseButtonUp { y, .. }
@@ -465,7 +490,32 @@ impl Workspaces {
                 line,
                 Color(28, 33, 39),
                 12,
-                41 + index as i32 * 21,
+                BAR_HEIGHT + 6 + index as i32 * 21,
+            )?;
+        }
+        if let Some(filters) = &self.filters {
+            canvas.set_draw_color(if filters.updating() {
+                SdlColor::RGB(200, 208, 220)
+            } else {
+                SdlColor::RGB(30, 77, 144)
+            });
+            let button = filter_button();
+            canvas.fill_rect(button)?;
+            text(
+                canvas,
+                fonts.get(14)?,
+                "Atualizar listas",
+                Color(255, 255, 255),
+                button.x() + 10,
+                button.y() + 3,
+            )?;
+            text(
+                canvas,
+                fonts.get(14)?,
+                &format!("{} · Ctrl+U", filters.summary()),
+                Color(28, 33, 39),
+                button.right() + 12,
+                button.y() + 3,
             )?;
         }
         Ok(())
@@ -515,6 +565,7 @@ mod tests {
             pss: Some(300),
             system_limit: None,
             disk: [Ok(0), Ok(0)],
+            filters: None,
         };
         let mut tabs = [
             Tab::new(workspaces.browser(url.clone(), 0), 0),

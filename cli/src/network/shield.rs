@@ -1,13 +1,24 @@
 //! Bloqueio de anúncios e rastreadores, no modelo do Apollo original: dois
 //! motores independentes (EasyList e EasyPrivacy), consultados antes de cada
 //! sub-recurso. A navegação principal nunca passa por eles, porque foi pedida
-//! pelo usuário. Só as regras de rede são carregadas: sem JavaScript na Web
-//! pública, filtros cosméticos e scriptlets não teriam efeito.
+//! pelo usuário. Regras de rede e de ocultação de elementos são carregadas;
+//! scriptlets ficam de fora porque a Web pública roda sem JavaScript.
 
 use adblock::{Engine, request::Request};
 use apollo_engine::layout::assets::ResourceKind;
 use reqwest::Url;
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    sync::RwLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// When the bundled lists were published, read from their header at build time.
+const EMBEDDED_UPDATED: &str = env!("APOLLO_FILTERS_UPDATED");
+/// Lists older than this trigger the update reminder.
+pub const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// "Ignore" silences the reminder for this long.
+pub const SNOOZE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 const EMBEDDED: [&[u8]; 2] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/ads.dat")),
@@ -42,42 +53,91 @@ impl Blocked {
     }
 }
 
+/// Persisted in the profile next to the downloaded lists.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+struct State {
+    /// Seconds since the epoch of the last successful update.
+    #[serde(default)]
+    updated: u64,
+    #[serde(default)]
+    snoozed_until: u64,
+}
+
 pub struct Shield {
-    engines: [Engine; 2],
+    engines: RwLock<[Engine; 2]>,
+    /// Seconds since the epoch when the lists in use were published or fetched.
+    updated: RwLock<u64>,
+    directory: Option<PathBuf>,
 }
 
 impl Shield {
-    /// Usa as listas baixadas por `apollo update-filters` quando forem válidas
-    /// para esta versão do motor; senão, as embutidas no executável.
+    /// Usa as listas baixadas pelo usuário quando forem válidas para esta
+    /// versão do motor; senão, as embutidas no executável.
     pub fn load() -> Self {
-        let engines = [0, 1].map(|index| {
-            let mut engine = Engine::default();
-            let updated = filters_dir()
-                .and_then(|dir| std::fs::read(dir.join(format!("{}.dat", NAMES[index]))).ok())
-                .is_some_and(|bytes| engine.deserialize(&bytes).is_ok());
-            if !updated {
-                engine
-                    .deserialize(EMBEDDED[index])
-                    .expect("embedded filter engine");
-            }
-            engine
-        });
-        Self { engines }
+        Self::load_from(filters_dir())
+    }
+
+    fn load_from(directory: Option<PathBuf>) -> Self {
+        let (engines, updated) = engines(directory.as_deref());
+        Self {
+            engines: RwLock::new(engines),
+            updated: RwLock::new(updated),
+            directory,
+        }
     }
 
     #[cfg(test)]
     pub fn from_rules(ads: &str, trackers: &str) -> Self {
         Self {
-            engines: [ads, trackers].map(|rules| Engine::new_with_list_text(rules.to_owned())),
+            engines: RwLock::new(
+                [ads, trackers].map(|rules| Engine::new_with_list_text(rules.to_owned())),
+            ),
+            updated: RwLock::new(0),
+            directory: None,
         }
+    }
+
+    /// Downloads the lists, stores them in the profile and starts using them.
+    pub fn update(&self) -> Result<String, String> {
+        let directory = self
+            .directory
+            .as_deref()
+            .ok_or("Defina HOME ou XDG_DATA_HOME.")?;
+        let report = download(directory)?;
+        let (engines, updated) = engines(Some(directory));
+        *self.engines.write().map_err(|error| error.to_string())? = engines;
+        *self.updated.write().map_err(|error| error.to_string())? = updated;
+        Ok(report)
+    }
+
+    /// Days since the lists in use were published or downloaded.
+    pub fn age_days(&self, now: SystemTime) -> u64 {
+        let updated = self.updated.read().map_or(0, |updated| *updated);
+        seconds(now).saturating_sub(updated) / 86_400
+    }
+
+    /// Whether to show the reminder: the lists are stale and the user has not
+    /// asked to ignore it recently.
+    pub fn needs_reminder(&self, now: SystemTime) -> bool {
+        self.age_days(now) >= STALE_AFTER.as_secs() / 86_400
+            && read_state(self.directory.as_deref()).snoozed_until <= seconds(now)
+    }
+
+    /// Silences the reminder until `SNOOZE` has passed.
+    pub fn snooze(&self, now: SystemTime) -> Result<(), String> {
+        let directory = self.directory.as_deref().ok_or("Perfil indisponível.")?;
+        let mut state = read_state(Some(directory));
+        state.snoozed_until = seconds(now) + SNOOZE.as_secs();
+        write_state(directory, state)
     }
 
     pub fn check(&self, url: &Url, source: &Url, kind: ResourceKind) -> Option<Category> {
         let request =
             Request::new(url.as_str(), source.as_str(), request_type(kind), "GET").ok()?;
+        let engines = self.engines.read().ok()?;
         [Category::Ads, Category::Trackers]
             .into_iter()
-            .zip(&self.engines)
+            .zip(engines.iter())
             .find_map(|(category, engine)| {
                 engine
                     .check_network_request(&request)
@@ -92,7 +152,10 @@ impl Shield {
     /// the classes and ids it uses, unless the lists exempt the site.
     pub fn hidden(&self, url: &Url, classes: &[String], ids: &[String]) -> Vec<String> {
         let mut selectors = std::collections::BTreeSet::new();
-        for engine in &self.engines {
+        let Ok(engines) = self.engines.read() else {
+            return Vec::new();
+        };
+        for engine in engines.iter() {
             let resources = engine.url_cosmetic_resources(url.as_str());
             if !resources.generichide {
                 selectors.extend(engine.hidden_class_id_selectors(
@@ -109,6 +172,52 @@ impl Shield {
             .take(apollo_engine::layout::assets::MAX_HIDDEN)
             .collect()
     }
+}
+
+/// Loads the downloaded lists when both are valid for this engine version,
+/// otherwise the bundled ones, and returns when they were obtained.
+fn engines(directory: Option<&Path>) -> ([Engine; 2], u64) {
+    let downloaded = directory.and_then(|directory| {
+        let mut engines = [Engine::default(), Engine::default()];
+        for (engine, name) in engines.iter_mut().zip(NAMES) {
+            let bytes = std::fs::read(directory.join(format!("{name}.dat"))).ok()?;
+            engine.deserialize(&bytes).ok()?;
+        }
+        let updated = read_state(Some(directory)).updated;
+        (updated > 0).then_some((engines, updated))
+    });
+    downloaded.unwrap_or_else(|| {
+        let engines = [0, 1].map(|index| {
+            let mut engine = Engine::default();
+            engine
+                .deserialize(EMBEDDED[index])
+                .expect("embedded filter engine");
+            engine
+        });
+        (engines, EMBEDDED_UPDATED.parse().unwrap_or(0))
+    })
+}
+
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn read_state(directory: Option<&Path>) -> State {
+    directory
+        .and_then(|directory| std::fs::read(directory.join("estado.json")).ok())
+        .filter(|bytes| bytes.len() <= 4096)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_state(directory: &Path, state: State) -> Result<(), String> {
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    serde_json::to_writer(&mut file, &state).map_err(|error| error.to_string())?;
+    file.persist(directory.join("estado.json"))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn request_type(kind: ResourceKind) -> &'static str {
@@ -204,12 +313,17 @@ fn filters_dir() -> Option<PathBuf> {
     Some(root.join("apollo-web/filters"))
 }
 
+/// Baixa as listas para o perfil, pela linha de comando.
+pub fn update() -> Result<String, String> {
+    let dir = filters_dir().ok_or("Defina HOME ou XDG_DATA_HOME.")?;
+    download(&dir)
+}
+
 /// Baixa EasyList e EasyPrivacy e grava os motores compilados no perfil.
 /// Só roda quando o usuário pede: o navegador não faz conexões espontâneas.
-pub fn update() -> Result<String, String> {
+fn download(dir: &Path) -> Result<String, String> {
     use adblock::lists::{FilterSet, ParseOptions, RuleTypes};
     use std::io::Read;
-    let dir = filters_dir().ok_or("Defina HOME ou XDG_DATA_HOME.")?;
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .https_only(true)
@@ -246,13 +360,16 @@ pub fn update() -> Result<String, String> {
         ));
         compiled.push((name, Engine::new_with_filter_set(set).serialize()));
     }
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     for (name, bytes) in compiled {
-        let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|error| error.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
         std::io::Write::write_all(&mut file, &bytes).map_err(|error| error.to_string())?;
         file.persist(dir.join(format!("{name}.dat")))
             .map_err(|error| error.to_string())?;
     }
+    let mut state = read_state(Some(dir));
+    state.updated = seconds(SystemTime::now());
+    write_state(dir, state)?;
     Ok(format!(
         "Listas atualizadas em {}.\n{}",
         dir.display(),
@@ -337,6 +454,25 @@ mod tests {
         let mut hidden = shield.hidden(&news, &classes, &ids);
         hidden.sort();
         assert_eq!(hidden, ["#banner", ".promo"]);
+    }
+
+    #[test]
+    fn reminder_waits_thirty_days_and_respects_the_snooze() {
+        let profile = tempfile::tempdir().unwrap();
+        let shield = Shield::load_from(Some(profile.path().to_owned()));
+        let published = UNIX_EPOCH + Duration::from_secs(EMBEDDED_UPDATED.parse().unwrap());
+        let day = Duration::from_secs(86_400);
+        assert_eq!(shield.age_days(published + 29 * day), 29);
+        assert!(!shield.needs_reminder(published + 29 * day));
+        let stale = published + 31 * day;
+        assert!(shield.needs_reminder(stale));
+        shield.snooze(stale).unwrap();
+        assert!(!shield.needs_reminder(stale + 13 * day));
+        assert!(shield.needs_reminder(stale + 15 * day));
+        // A corrupt download falls back to the bundled lists and their date.
+        std::fs::write(profile.path().join("ads.dat"), b"broken").unwrap();
+        let reloaded = Shield::load_from(Some(profile.path().to_owned()));
+        assert_eq!(reloaded.age_days(stale), 31);
     }
 
     #[test]

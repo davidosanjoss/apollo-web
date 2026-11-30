@@ -15,3 +15,7 @@ Favoritos e histórico ficam em arquivos locais separados por workspace e modo d
 Use a opção **Report a vulnerability** na aba **Security** para enviar o relato de forma privada. [Canal de segurança do Apollo Web](https://github.com/davidosanjoss/apollo-web/security/advisories/new) Para uma cópia privada, envie a descrição diretamente ao responsável pela distribuição por um canal privado acordado com ele. Inclua a versão, a distribuição e o comportamento observado. Use exemplos mínimos com dados fictícios.
 
 A triagem determina as versões afetadas, prepara um teste de regressão e coordena a divulgação com quem reportou. Nos casos que exigirem uma correção, o aviso acompanhará a versão corrigida e indicará os passos de atualização.
+
+## Dependências
+
+A CI verifica o `Cargo.lock` contra a base [RustSec](https://rustsec.org/) a cada mudança de dependências e toda segunda-feira. Vulnerabilidades, pacotes sem manutenção e versões retiradas falham a verificação. Para repetir localmente, instale `cargo-audit` e rode `cargo audit --deny warnings`. Os decodificadores de imagem e o parser de HTML e CSS recebem dados da Web apenas dentro do renderizador isolado, com limites de memória, CPU e tempo, para que uma falha em uma dependência fique contida na sandbox. As listas de bloqueio são baixadas somente por HTTPS a partir de `easylist.to`, com limite de tamanho, verificação do cabeçalho e gravação atômica no perfil.

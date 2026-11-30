@@ -323,6 +323,8 @@ impl AddressBar {
             error
         } else if browser.pending() {
             "Carregando…"
+        } else if let Some(notice) = &browser.notice {
+            notice
         } else {
             shield.as_deref().unwrap_or(hint)
         };

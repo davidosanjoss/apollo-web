@@ -1,0 +1,25 @@
+name: Auditoria de dependências
+
+# Verifica o Cargo.lock contra a base RustSec a cada mudança de dependências
+# e toda segunda-feira, para pegar alertas publicados depois do merge.
+on:
+  push:
+    paths: [Cargo.lock, '**/Cargo.toml', .github/workflows/audit.yml]
+  pull_request:
+    paths: [Cargo.lock, '**/Cargo.toml', .github/workflows/audit.yml]
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable install --locked cargo-audit
+      # Vulnerabilidades, pacotes abandonados e versões retiradas falham o job.
+      - run: cargo +stable audit --deny warnings
