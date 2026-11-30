@@ -1,7 +1,7 @@
 use super::{BAR_HEIGHT, Browser, Fonts, WINDOW_TITLE, library::Library, text};
 use crate::{
     cache::{self, Cache},
-    network::{Blocklist, Mode, Session},
+    network::{Blocklist, Mode, Session, Shield},
     resources::{self, Limits, MIB},
     worker::Renderer,
 };
@@ -124,6 +124,7 @@ impl Workspaces {
         let limits = Limits::from_env()?;
         let root = cache::data_root();
         let blocklist = Arc::new(Blocklist::from_env()?);
+        let shield = (mode == Mode::Public).then(|| Arc::new(Shield::load()));
         let session = |name| {
             let disk = root.as_ref().map(|root| {
                 let root = if mode == Mode::Public {
@@ -140,6 +141,10 @@ impl Workspaces {
                 mode,
                 blocklist.clone(),
             )
+            .map(|session| match &shield {
+                Some(shield) => session.with_shield(shield.clone()),
+                None => session,
+            })
             .map(Arc::new)
         };
         let sessions = [session(DIRECTORY_NAMES[0])?, session(DIRECTORY_NAMES[1])?];
@@ -547,6 +552,7 @@ mod tests {
         tabs[1].browser.scroll = 0; // The blank viewport was clamped while loading.
         sender
             .send(Ok(Rendered {
+                blocked: None,
                 url: url.clone(),
                 html: Arc::new(super::super::RenderInput::new(html.clone())),
                 page: page(),

@@ -1,3 +1,4 @@
+use crate::network::Blocked;
 use apollo_engine::layout::assets::{
     Assets, Bitmap, MAX_IMAGE_PIXELS, MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES, Resource, ResourceKind,
 };
@@ -46,11 +47,15 @@ pub struct Fetched {
     pub body: Vec<u8>,
 }
 
+/// Fetches the references a document declared. With `protect`, the shield
+/// skips ads and trackers before any connection and counts them.
 pub fn fetch(
     session: &crate::network::Session,
     base: &Url,
     references: Vec<Resource>,
-) -> Vec<Fetched> {
+    protect: bool,
+) -> (Vec<Fetched>, Blocked) {
+    let mut blocked = Blocked::default();
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut budget = BATCH_BUDGET;
     let mut fetched = Vec::new();
@@ -67,9 +72,14 @@ pub fn fetch(
         if limit == 0 {
             continue;
         }
-        if let Ok(url) = session.mode().resolve(base, &resource.href)
-            && let Ok(body) = session.resource(base, url, resource.kind, deadline, limit)
-        {
+        let Ok(url) = session.mode().subresource(base, &resource.href) else {
+            continue;
+        };
+        if protect && let Some(category) = session.blocked(base, &url, resource.kind) {
+            blocked.add(category);
+            continue;
+        }
+        if let Ok(body) = session.resource(base, url, resource.kind, deadline, limit, protect) {
             budget -= body.len();
             if resource.kind == ResourceKind::Script {
                 script_budget -= body.len();
@@ -77,7 +87,7 @@ pub fn fetch(
             fetched.push(Fetched { resource, body });
         }
     }
-    fetched
+    (fetched, blocked)
 }
 
 pub fn fetch_module_graph(
@@ -124,6 +134,7 @@ pub fn fetch_module_graph(
                 ResourceKind::Script,
                 deadline,
                 budget.min(MAX_SCRIPT),
+                true,
             ) {
                 budget -= body.len();
                 input.fetched.push(Fetched {

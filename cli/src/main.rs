@@ -20,7 +20,8 @@ mod worker;
 
 const HELP: &str =
     "Uso: apollo <tokens|tree|text|window|window-url|window-web|window-js> <arquivo.html>
-Os modos gráficos exigem --features desktop. Diagnóstico: apollo check-sandbox ou apollo check-javascript.";
+Os modos gráficos exigem --features desktop. Diagnóstico: apollo check-sandbox ou apollo check-javascript.
+Listas de bloqueio: apollo update-filters.";
 
 fn main() -> ExitCode {
     match run() {
@@ -46,6 +47,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() == 1 && args[0] == "check-sandbox" {
         worker::Renderer::new(&desktop::font_path()?)?.audit()?;
         println!("Sandbox verificada: renderização, IPC, arquivos privados, ambiente e rede.");
+        return Ok(());
+    }
+    #[cfg(feature = "desktop")]
+    if args.len() == 1 && args[0] == "update-filters" {
+        println!("{}", network::update_filters()?);
         return Ok(());
     }
     #[cfg(feature = "desktop")]

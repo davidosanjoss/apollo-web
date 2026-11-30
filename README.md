@@ -109,6 +109,20 @@ A [demonstração de temporizadores](fixtures/javascript-timers.html) usa `setTi
 
 Cada documento aceita até 32 temporizadores de disparo único, com atrasos entre 10 ms e 60 s e callbacks do tipo função. Somente a aba ativa recebe callbacks. Uma aba em segundo plano pode entregar timers vencidos ao voltar a ficar ativa. Recarregar ou hibernar cancela a fila do documento anterior. Cada callback, junto de suas microtarefas, tem o mesmo orçamento de 100 ms dos cliques.
 
+## Escudo de anúncios e rastreadores
+
+No modo `window-web`, o navegador aceita CSS e imagens de outros domínios HTTPS públicos. Antes de cada conexão, dois motores independentes verificam o endereço. O de anúncios usa a [EasyList](https://easylist.to/) e o de rastreadores usa a EasyPrivacy. A página pedida pelo usuário nunca é bloqueada. Requisições a outro domínio registrável seguem sem cookies, e parâmetros de rastreio como `utm_*`, `fbclid` e `gclid` são removidos do endereço antes da navegação.
+
+A barra mostra quantos anúncios e rastreadores foram bloqueados na página. `F12` pausa o escudo na aba atual e recarrega a página. Pressione de novo para reativar.
+
+As listas ficam em [`filters/`](filters/README.md), apenas com regras de rede. Sem JavaScript na Web pública, filtros cosméticos e scriptlets não teriam efeito. A compilação converte as listas para o formato binário do [adblock-rust](https://github.com/brave/adblock-rust), que o executável embute e carrega em cerca de 2 ms, com cerca de 6 MiB de memória. Para usar listas mais recentes sem recompilar, execute:
+
+```sh
+cargo run --locked -p apollo-cli --features desktop -- update-filters
+```
+
+O comando grava as listas compiladas em `~/.local/share/apollo-web/filters`, que têm prioridade sobre as embutidas. O navegador não atualiza as listas sozinho para não abrir conexões que o usuário não pediu.
+
 ## Bloqueio de rastreadores por lista local
 
 Defina `APOLLO_BLOCKLIST` com o caminho para um arquivo UTF-8 antes de abrir o navegador. A lista vale para todos os workspaces nos modos em rede. Cada linha aceita um domínio ou IP e, opcionalmente, um caminho. Linhas vazias e comentários iniciados por `#` são ignorados.

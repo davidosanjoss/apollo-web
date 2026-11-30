@@ -305,12 +305,26 @@ impl AddressBar {
             .as_ref()
             .and_then(|edit| edit.error.as_deref())
             .or(browser.message.as_deref());
+        let shield = browser
+            .remote
+            .as_ref()
+            .filter(|remote| remote.session.mode() == Mode::Public)
+            .map(|remote| {
+                if remote.protect {
+                    format!(
+                        "{hint} · Escudo: {} anúncios e {} rastreadores bloqueados · F12 pausa",
+                        remote.blocked.ads, remote.blocked.trackers
+                    )
+                } else {
+                    format!("{hint} · Escudo pausado nesta aba · F12 reativa")
+                }
+            });
         let status = if let Some(error) = error {
             error
         } else if browser.pending() {
             "Carregando…"
         } else {
-            hint
+            shield.as_deref().unwrap_or(hint)
         };
         let status: String = status.chars().take(256).collect();
         text(

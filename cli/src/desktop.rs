@@ -208,6 +208,10 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 win_event: sdl2::event::WindowEvent::Exposed,
                 ..
             } => {}
+            Event::KeyDown {
+                keycode: Some(Keycode::F12),
+                ..
+            } => browser.toggle_shield(width as i32),
             Event::MouseWheel { y, direction, .. } => {
                 let delta = y.saturating_mul(48);
                 if direction == sdl2::mouse::MouseWheelDirection::Flipped {
@@ -345,6 +349,8 @@ impl Browser {
                 future: Vec::new(),
                 job: None,
                 width: 0,
+                protect: true,
+                blocked: network::Blocked::default(),
             }),
         }
     }
@@ -444,6 +450,9 @@ impl Browser {
                 {
                     *visit = Some(result.url.clone());
                     remote.visited = true;
+                }
+                if let Some(blocked) = result.blocked {
+                    remote.blocked = blocked;
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);
@@ -620,6 +629,18 @@ impl Browser {
         false
     }
 
+    /// Pauses or resumes the shield for this tab and reloads the page.
+    fn toggle_shield(&mut self, width: i32) {
+        if let Some(remote) = &mut self.remote
+            && remote.session.mode() == network::Mode::Public
+            && remote.job.is_none()
+        {
+            remote.protect = !remote.protect;
+            remote.width = width;
+            remote.start(Action::Reload, remote.url.clone(), None);
+        }
+    }
+
     fn reload_at(&mut self, width: i32) -> bool {
         let Some(remote) = &mut self.remote else {
             return self.reload();
@@ -766,6 +787,9 @@ struct Remote {
     future: Vec<(reqwest::Url, i32)>,
     job: Option<Job>,
     width: i32,
+    /// Ad and tracker blocking for this tab. F12 pauses it until reenabled.
+    protect: bool,
+    blocked: network::Blocked,
 }
 
 #[derive(Clone, Copy)]
@@ -788,6 +812,7 @@ struct Job {
 type LiveSession = std::sync::Arc<LiveRenderer>;
 
 struct Rendered {
+    blocked: Option<network::Blocked>,
     url: reqwest::Url,
     html: std::sync::Arc<RenderInput>,
     page: Page,
@@ -815,17 +840,21 @@ impl Remote {
         let renderer = self.renderer.clone();
         let session = self.session.clone();
         let scripting = self.scripting;
+        let protect = self.protect;
         let width = self.width;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = (|| {
+                let mut blocked = None;
                 let (url, html) = match html {
                     Some(html) => (url, html),
                     None => {
                         renderer.probe()?;
                         let (url, html) = session.fetch(url, matches!(action, Action::Reload))?;
                         let references = renderer.discover(&html, scripting)?;
-                        let fetched = subresources::fetch(&session, &url, references);
+                        let (fetched, count) =
+                            subresources::fetch(&session, &url, references, protect);
+                        blocked = Some(count);
                         let mut input = RenderInput {
                             html,
                             fetched,
@@ -847,6 +876,7 @@ impl Remote {
                     (None, renderer.render(&html, width)?)
                 };
                 Ok(Rendered {
+                    blocked,
                     url,
                     html,
                     page,
@@ -1140,6 +1170,7 @@ mod tests {
         let next_page = layout(&parse(&html).unwrap(), 320, |_, _| 12);
         sender
             .send(Ok(Rendered {
+                blocked: None,
                 url: next.clone(),
                 html: std::sync::Arc::new(RenderInput::new(html)),
                 page: next_page,

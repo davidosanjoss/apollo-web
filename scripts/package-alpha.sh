@@ -40,7 +40,7 @@ cp -r docs fixtures "$stage/$binary/"
 } > "$stage/$binary/BUILD.txt"
 
 cp -r .github .dockerignore .gitignore Cargo.toml Cargo.lock GDD.md LICENSE README.md CONTRIBUTING.md SECURITY.md \
-    cli docs engine fixtures packaging scripts "$stage/$source_package/"
+    cli docs engine filters fixtures packaging scripts "$stage/$source_package/"
 (
     cd -- "$stage/$source_package"
     cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml

@@ -1,4 +1,5 @@
 mod blocklist;
+mod shield;
 
 use crate::cache::Cache;
 use apollo_engine::MAX_INPUT_BYTES;
@@ -14,6 +15,7 @@ use reqwest::{
     },
     redirect::Policy,
 };
+pub(crate) use shield::{Blocked, Shield, clean_url, update as update_filters};
 use std::{
     collections::VecDeque,
     io::Read,
@@ -95,6 +97,20 @@ impl Mode {
             .map_err(|_| invalid())?;
         let address = std::str::from_utf8(&decoded).map_err(|_| invalid())?;
         self.parse(address)
+    }
+
+    /// Resolves a stylesheet, image or script reference. The loopback test mode
+    /// keeps every request on the document origin. The public mode accepts any
+    /// public HTTPS origin, which the shield and the cookie policy then filter.
+    pub fn subresource(self, base: &Url, target: &str) -> Result<Url, String> {
+        match self {
+            Self::Loopback => self.resolve(base, target),
+            Self::Public => self.parse(
+                base.join(target)
+                    .map_err(|error| error.to_string())?
+                    .as_str(),
+            ),
+        }
     }
 
     pub fn resolve(self, base: &Url, target: &str) -> Result<Url, String> {
@@ -188,28 +204,42 @@ fn attachment(headers: &HeaderMap) -> bool {
 #[derive(Clone)]
 struct Connection {
     client: Client,
+    /// Requests to third parties never read or store cookies.
+    anonymous: Client,
     cookies: Arc<Jar>,
 }
 
 impl Connection {
     fn new(mode: Mode) -> Result<Self, String> {
         let cookies = Arc::new(Jar::default());
-        let mut builder = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .connect_timeout(TIMEOUT)
-            .cookie_provider(cookies.clone());
-        if mode == Mode::Public {
-            builder = builder.dns_resolver(Arc::new(PublicDns));
-        }
-        let client = builder.build().map_err(|error| error.to_string())?;
-        Ok(Self { client, cookies })
+        let builder = || {
+            let builder = Client::builder()
+                .no_proxy()
+                .redirect(Policy::none())
+                .connect_timeout(TIMEOUT);
+            if mode == Mode::Public {
+                builder.dns_resolver(Arc::new(PublicDns))
+            } else {
+                builder
+            }
+        };
+        let client = builder()
+            .cookie_provider(cookies.clone())
+            .build()
+            .map_err(|error| error.to_string())?;
+        let anonymous = builder().build().map_err(|error| error.to_string())?;
+        Ok(Self {
+            client,
+            anonymous,
+            cookies,
+        })
     }
 }
 
 pub struct Session {
     mode: Mode,
     blocklist: Arc<Blocklist>,
+    shield: Option<Arc<Shield>>,
     connection: RwLock<Connection>,
     cache: Option<Cache>,
     quota: Mutex<u64>,
@@ -237,6 +267,7 @@ impl Session {
         let session = Self {
             mode,
             blocklist,
+            shield: None,
             connection: RwLock::new(Connection::new(mode)?),
             cache,
             quota: Mutex::new(quota),
@@ -248,6 +279,22 @@ impl Session {
         };
         session.set_quota(quota)?;
         Ok(session)
+    }
+
+    /// Enables ad and tracker blocking for subresources of this session.
+    pub fn with_shield(mut self, shield: Arc<Shield>) -> Self {
+        self.shield = Some(shield);
+        self
+    }
+
+    /// Returns the shield category that blocks this subresource, if any.
+    pub fn blocked(
+        &self,
+        origin: &Url,
+        url: &Url,
+        kind: apollo_engine::layout::assets::ResourceKind,
+    ) -> Option<shield::Category> {
+        self.shield.as_ref()?.check(url, origin, kind)
     }
 
     pub fn clear_cookies(&self) -> Result<(), String> {
@@ -300,6 +347,7 @@ impl Session {
         kind: apollo_engine::layout::assets::ResourceKind,
         deadline: Instant,
         limit: usize,
+        protect: bool,
     ) -> Result<Vec<u8>, String> {
         use apollo_engine::layout::assets::ResourceKind;
         if kind == ResourceKind::Script && self.mode != Mode::Loopback {
@@ -317,14 +365,21 @@ impl Session {
             apollo_engine::layout::assets::ResourceKind::Script => "text/javascript",
         };
         for _ in 0..=MAX_REDIRECTS {
-            url = self.mode.resolve(origin, url.as_str())?;
+            url = self.mode.subresource(origin, url.as_str())?;
             self.blocklist.check(&url)?;
+            if protect && self.blocked(origin, &url, kind).is_some() {
+                return Err("Bloqueado pelo escudo.".into());
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            let response = connection
-                .client
+            let client = if shield::third_party(&url, origin) {
+                &connection.anonymous
+            } else {
+                &connection.client
+            };
+            let response = client
                 .get(url.clone())
                 .timeout(remaining)
                 .send()
@@ -338,7 +393,7 @@ impl Session {
                     .get(LOCATION)
                     .and_then(|value| value.to_str().ok())
                     .ok_or("Location inválido.")?;
-                url = self.mode.resolve(&url, location)?;
+                url = self.mode.subresource(&url, location)?;
                 continue;
             }
             if attachment(response.headers()) {
@@ -386,6 +441,9 @@ impl Session {
             .map_err(|error| error.to_string())?
             .clone();
         let mut url = self.mode.parse(url.as_str())?;
+        if self.shield.is_some() {
+            clean_url(&mut url);
+        }
         let start = Instant::now();
         for redirect_count in 0..=MAX_REDIRECTS {
             self.blocklist.check(&url)?;
@@ -669,6 +727,7 @@ mod tests {
                 ResourceKind::Script,
                 Instant::now() + TIMEOUT,
                 limit,
+                true,
             )
         };
         assert!(fetch("redirect.js", 64).is_err());
@@ -796,7 +855,7 @@ mod tests {
             kind: ResourceKind::Css,
             href: href.into(),
         });
-        let fetched = crate::subresources::fetch(&session, &url, references.into());
+        let (fetched, _) = crate::subresources::fetch(&session, &url, references.into(), true);
         assert_eq!(fetched.len(), 1);
         assert_eq!(fetched[0].resource.href, "/style");
         server.join().unwrap();
@@ -877,6 +936,7 @@ mod tests {
                 ResourceKind::Css,
                 Instant::now() + TIMEOUT,
                 1024,
+                true,
             )
         };
         assert_eq!(css(tracked).unwrap_err(), blocked);

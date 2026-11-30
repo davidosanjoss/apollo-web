@@ -20,9 +20,13 @@ tempfile = { version = "3", optional = true }
 png = { version = "0.18", optional = true }
 tokio = { version = "1", features = ["net"], optional = true }
 rquickjs = { version = "=0.15.0", features = ["loader"], optional = true }
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"], optional = true }
+
+[build-dependencies]
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"], optional = true }
 
 [features]
-desktop = ["dep:base64", "dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "dep:png", "dep:tokio", "dep:rquickjs", "apollo-engine/serde"]
+desktop = ["dep:base64", "dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "dep:png", "dep:tokio", "dep:rquickjs", "dep:adblock", "apollo-engine/serde"]
 
 [dev-dependencies]
 rcgen = "0.14"
