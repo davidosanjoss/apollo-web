@@ -1,0 +1,14 @@
+name: Rust
+
+on: [push, pull_request]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev fonts-dejavu-core
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - run: cargo +stable test --locked --workspace --all-features

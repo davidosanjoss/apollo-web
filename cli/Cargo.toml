@@ -1,0 +1,25 @@
+[package]
+name = "apollo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "apollo"
+path = "src/main.rs"
+
+[dependencies]
+apollo-engine = { path = "../engine" }
+sdl2 = { version = "0.38", features = ["ttf", "use-pkgconfig"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "cookies"], optional = true }
+serde_json = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+sha2 = { version = "0.10", optional = true }
+tempfile = { version = "3", optional = true }
+
+[features]
+desktop = ["dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "apollo-engine/serde"]
+
+[dev-dependencies]
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

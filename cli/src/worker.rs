@@ -1,0 +1,212 @@
+//! One request per process. The renderer gets HTML on stdin and emits a typed paint list.
+
+use apollo_engine::{MAX_INPUT_BYTES, layout::Page};
+use std::{
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_REPLY: usize = 16 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(3);
+const PROTOCOL: [u8; 4] = *b"APL1";
+
+pub struct Renderer {
+    executable: PathBuf,
+    font: PathBuf,
+}
+
+impl Renderer {
+    pub fn new(font: &Path) -> Result<Self, String> {
+        Ok(Self {
+            executable: std::env::current_exe().map_err(|error| error.to_string())?,
+            font: font.canonicalize().map_err(|error| error.to_string())?,
+        })
+    }
+
+    pub fn probe(&self) -> Result<(), String> {
+        self.render("<p>Apollo</p>", 160).map(|_| ())
+    }
+
+    pub fn audit(&self) -> Result<(), String> {
+        self.probe()?;
+        let mut marker = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+        writeln!(marker, "sandbox audit marker").map_err(|error| error.to_string())?;
+        let port =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
+        let address = port.local_addr().map_err(|error| error.to_string())?;
+        let mut command = self.command();
+        command
+            .env("APOLLO_SANDBOX_AUDIT", "host")
+            .args(["--audit-worker", &address.to_string()]);
+        let path = marker
+            .path()
+            .to_str()
+            .ok_or("Caminho de teste precisa estar em UTF-8.")?;
+        let reply = exchange(command, path.as_bytes())?;
+        if reply != b"APOLLO-AUDIT-1" {
+            return Err("A política de isolamento falhou no diagnóstico.".into());
+        }
+        Ok(())
+    }
+
+    pub fn render(&self, html: &str, width: i32) -> Result<Page, String> {
+        let width = width.clamp(1, 8192).to_string();
+        let mut command = self.command();
+        command.args(["--render-worker", &width]);
+        let bytes = exchange(command, html.as_bytes())?;
+        let data = bytes
+            .strip_prefix(&PROTOCOL)
+            .ok_or("Versão de IPC inválida.")?;
+        let page: Page =
+            serde_json::from_slice(data).map_err(|_| "Resposta inválida do renderizador.")?;
+        if !page.validate() {
+            return Err("Geometria inválida recebida do renderizador.".into());
+        }
+        Ok(page)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new("/usr/bin/prlimit");
+        command
+            .env_clear()
+            .args([
+                "--as=536870912:536870912",
+                "--cpu=2:2",
+                "--core=0:0",
+                "--",
+                "/usr/bin/bwrap",
+                "--unshare-all",
+                "--unshare-user",
+                "--disable-userns",
+                "--die-with-parent",
+                "--new-session",
+                "--cap-drop",
+                "ALL",
+                "--clearenv",
+                "--ro-bind",
+                "/usr/lib",
+                "/usr/lib",
+                "--ro-bind-try",
+                "/usr/lib64",
+                "/usr/lib64",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--chdir",
+                "/",
+                "--ro-bind",
+            ])
+            .arg(&self.executable)
+            .args(["/apollo", "--ro-bind"])
+            .arg(&self.font)
+            .args(["/font.ttf", "--remount-ro", "/", "--", "/apollo"]);
+        command
+    }
+}
+
+fn exchange(mut command: Command, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Falha ao iniciar o renderizador isolado: {error}"))?;
+    let mut input = child.stdin.take().expect("piped stdin");
+    let output = child.stdout.take().expect("piped stdout");
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || input.write_all(data));
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            output
+                .take((MAX_REPLY + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("O renderizador isolado excedeu seu tempo ou falhou.");
+                }
+            }
+        }?;
+        let written = writer.join().map_err(|_| "Falha ao enviar o documento.")?;
+        let bytes = reader
+            .join()
+            .map_err(|_| "Falha ao ler o renderizador.")?
+            .map_err(|error| error.to_string())?;
+        if !status.success() || written.is_err() || bytes.len() > MAX_REPLY {
+            return Err("O renderizador isolado falhou ou excedeu seu limite de resposta.".into());
+        }
+        Ok(bytes)
+    })
+}
+
+pub fn audit_child(address: &str) -> Result<(), String> {
+    let address: SocketAddr = address
+        .parse()
+        .map_err(|_| "Endereço de diagnóstico inválido.")?;
+    if !address.ip().is_loopback() {
+        return Err("O teste de rede requer loopback.".into());
+    }
+    let mut marker = String::new();
+    io::stdin()
+        .take(4096)
+        .read_to_string(&mut marker)
+        .map_err(|error| error.to_string())?;
+    if marker.is_empty()
+        || std::env::var_os("APOLLO_SANDBOX_AUDIT").is_some()
+        || !matches!(std::fs::metadata(&marker), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        || Path::new("/proc/self").exists()
+        || TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
+    {
+        return Err("Recurso externo visível no renderizador de diagnóstico.".into());
+    }
+    print!("APOLLO-AUDIT-1");
+    Ok(())
+}
+
+pub fn run(width: &str) -> Result<(), String> {
+    let width: i32 = width.parse().map_err(|_| "Largura inválida.")?;
+    if !(1..=8192).contains(&width) {
+        return Err("Largura fora dos limites.".into());
+    }
+    let mut bytes = Vec::new();
+    io::stdin()
+        .take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    let html = std::str::from_utf8(&bytes).map_err(|_| "O documento precisa estar em UTF-8.")?;
+    let nodes = apollo_engine::parse(html).map_err(|error| error.to_string())?;
+    let page = super::desktop::render_worker(&nodes, width)?;
+    let mut output = io::stdout().lock();
+    output
+        .write_all(&PROTOCOL)
+        .map_err(|error| error.to_string())?;
+    serde_json::to_writer(output, &page).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_failure_is_reported_and_the_next_exchange_can_run() {
+        assert!(exchange(Command::new("/usr/bin/false"), b"document").is_err());
+        assert_eq!(
+            exchange(Command::new("/usr/bin/cat"), b"document").unwrap(),
+            b"document"
+        );
+    }
+}

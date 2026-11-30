@@ -1,0 +1,110 @@
+# Apollo Rust
+
+Navegador experimental de código aberto com motor próprio em Rust. O protótipo abre HTML local no terminal e em uma janela Linux. O [GDD](GDD.md) descreve a arquitetura proposta e os marcos até o alfa.
+
+O candidato `0.1.0-alpha.1` tem um [roteiro de build e pacotes](docs/alfa-linux.md), uma [matriz de compatibilidade](docs/compatibilidade.md), [instruções de contribuição](CONTRIBUTING.md) e uma [política de segurança](SECURITY.md).
+
+## Primeira demonstração
+
+Use uma toolchain Rust estável com Cargo, rustfmt e Clippy. Na raiz do projeto, execute:
+
+```sh
+cargo run --locked -p apollo-cli -- tokens fixtures/primeira-pagina.html
+cargo run --locked -p apollo-cli -- tree fixtures/primeira-pagina.html
+cargo run --locked -p apollo-cli -- text fixtures/primeira-pagina.html
+```
+
+`tokens` mostra como a leitura separa tags, atributos e texto. `tree` mostra como o motor organiza esses elementos numa árvore, inclusive com o fechamento implícito dos parágrafos da fixture. `text` percorre a árvore e mostra o conteúdo legível.
+
+A biblioteca em `engine/` concentra o processamento usado pela CLI e pela janela. A CLI em `cli/` lê arquivos UTF-8 de até 1 MiB, aceita BOM inicial e tem limite de 128 elementos abertos no motor. O subconjunto inclui atributos com e sem aspas, comentários, elementos vazios e algumas regras de fechamento implícito para parágrafos e itens de lista. As referências com ponto e vírgula aceitas são `amp`, `lt`, `gt`, `quot`, `apos`, `nbsp` e referências numéricas dentro do limite do analisador. Scripts e estilos ficam fora da saída textual. O modo textual continua disponível para isolar e diagnosticar a etapa de HTML.
+
+## Janela no Linux
+
+Instale SDL2, SDL2_ttf, pkg-config e DejaVu Sans. No Debian ou Ubuntu, os pacotes são `libsdl2-dev`, `libsdl2-ttf-dev`, `pkg-config` e `fonts-dejavu-core`. No Arch, use `sdl2` ou `sdl2-compat`, `sdl2_ttf`, `pkgconf` e `ttf-dejavu`. O caminho da fonte pode ser configurado em `APOLLO_FONT`.
+
+```sh
+cargo run --locked -p apollo-cli --features desktop -- window fixtures/pagina-estilizada.html
+```
+
+Redimensione a janela para recalcular as quebras de linha. Use a roda, as setas, Page Up, Page Down, Home ou End para rolar. Os links abrem arquivos HTML relativos dentro da pasta inicial. Use Voltar ou Backspace para retornar, F5 para recarregar e Esc para fechar.
+
+O motor calcula a cascata por especificidade, ordem de origem no documento e estilo em atributo. O subconjunto inicial aceita seletores de tag, classe e ID no mesmo elemento, listas de seletores e regras em `<style>`. As propriedades incluem `display`, `color`, `background-color`, `font-size`, `margin`, `padding` e `width`. Medidas são inteiros em px nos intervalos aceitos; cores são nomes básicos ou valores hexadecimais de três ou seis dígitos. Cor e tamanho do texto são herdados. O layout simplifica margens, fluxo de texto e caixas e usa uma única família de fonte. Folhas externas, regras condicionais e JavaScript ficam para marcos posteriores.
+
+A primeira medição do build release no Linux sob Xvfb, com a fixture e janela de 900 × 650, registrou cerca de 67 MiB de PSS e 121 MiB de RSS após o desenho. A captura usada no teste incluiu sondagem e esperas fixas, então essa execução serve para validar a janela e medir memória, sem estabelecer uma meta de tempo de inicialização.
+
+## Navegação de teste por HTTP e HTTPS
+
+O modo `window-url` aceita endereços IP de loopback, como `127.0.0.1` e `[::1]`. Ele requer Bubblewrap em `/usr/bin/bwrap`, `prlimit` do util-linux e namespaces de usuário disponíveis no Linux. Primeiro, verifique o ambiente:
+
+```sh
+cargo run --locked -p apollo-cli --features desktop -- check-sandbox
+```
+
+Em outro terminal, sirva as páginas de exemplo:
+
+```sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory fixtures
+```
+
+Abra a página e siga o link na janela:
+
+```sh
+cargo run --locked -p apollo-cli --features desktop -- window-url http://127.0.0.1:8765/pagina-estilizada.html
+```
+
+O Apollo busca apenas o documento HTML solicitado, com corpo UTF-8 de até 1 MiB, até quatro redirecionamentos e prazo de quatro segundos por navegação. Links e redirecionamentos devem manter esquema, IP e porta. O cliente usa `reqwest` com rustls e as raízes públicas fornecidas pela biblioteca. Certificados não confiáveis são rejeitados e proxies do ambiente ficam desativados. O modo de teste busca o HTML sob demanda e opera sem telemetria. [Documentação do cliente HTTP](https://docs.rs/reqwest/0.12.28/reqwest/blocking/struct.ClientBuilder.html)
+
+### Isolamento experimental
+
+Antes de buscar o documento, o navegador verifica se o renderizador isolado consegue iniciar e responder. O processo principal mantém a rede e a janela. Um processo descartável recebe HTML por pipe e devolve uma lista tipada de comandos de pintura. O processo tem namespaces separados, inclusive o de rede, ambiente limpo e montagens somente de leitura para o executável, a fonte e os diretórios de bibliotecas do sistema. A configuração dispensa acesso à pasta pessoal, à sessão gráfica e ao perfil do navegador. [Bubblewrap](https://github.com/containers/bubblewrap/blob/main/README.md)
+
+O processo principal valida o tamanho, a versão e os campos da resposta. O renderizador tem prazo de três segundos, dois segundos de CPU, 512 MiB de espaço de endereçamento virtual por processo e resposta de até 16 MiB. A interface continua processando eventos durante a busca e conserva a última página desenhada se a busca ou a renderização falhar. Use F5 para recarregar ou siga de novo o link. O modo `window` de arquivos locais continua usando o motor no processo principal.
+
+O alfa usa navegação em loopback. A ampliação para a Web pública depende da validação da política de isolamento e dos limites nas plataformas alvo.
+
+## Workspaces e limites de recursos
+
+Os controles ficam disponíveis no modo `window-url`. A janela começa em **Pessoal**; `Ctrl+2` abre **Trabalho** na URL inicial e `Ctrl+1` retorna. `Ctrl+T` abre a URL atual em outra aba no mesmo workspace. Use `Ctrl+Tab` para alternar entre abas do workspace e `Ctrl+W` para fechar a aba. O protótipo comporta até 12 abas por janela.
+
+As abas do mesmo workspace compartilham cookies em memória. Cada workspace tem sua própria sessão e seus próprios caches. Cookies duram até fechar o navegador ou usar `F11` no painel do workspace. Após limpar, use `F5` para atualizar a página exibida.
+
+Abra o painel com `F2`:
+
+| Controle | Teclas no painel | Configuração inicial |
+| --- | --- | --- |
+| Cache em disco por workspace | `F3` diminui e `F4` aumenta | `APOLLO_CACHE_MIB`, de 0 a 256. Padrão 0. |
+| Cache em RAM por workspace | `F9` diminui, `F10` aumenta e `F8` limpa | `APOLLO_MEMORY_CACHE_MIB`, de 0 a 64. Padrão 0. |
+| Meta de memória da janela | `F6` diminui e `F7` aumenta | `APOLLO_RAM_MIB`, de 0 a 4096. Padrão 128. O valor 0 desativa a hibernação automática. |
+
+As teclas alteram os valores da sessão atual. As variáveis de ambiente permitem escolher valores exatos para cada inicialização. Com o servidor de exemplo em execução, use uma meta baixa para exercitar a hibernação:
+
+```sh
+APOLLO_RAM_MIB=1 APOLLO_CACHE_MIB=8 APOLLO_MEMORY_CACHE_MIB=4 \
+  cargo run --locked -p apollo-cli --features desktop -- window-url http://127.0.0.1:8765/pagina-estilizada.html
+```
+
+O cache optativo só guarda respostas HTML HTTP 200 a requisições sem cookies com `Cache-Control: public, max-age=...`. Respostas com `Set-Cookie`, `Vary`, `private`, `no-store` ou `no-cache` ficam fora da política. O cache em disco usa `$XDG_CACHE_HOME/apollo-rust/http` ou `~/.cache/apollo-rust/http`, em subdiretórios por workspace. A cota mede os bytes dos arquivos de resposta. Ao diminuir a cota, o Apollo remove as entradas mais antigas até caber no orçamento. Com zero, esvazia o cache do workspace. `F5` busca uma versão nova na rede. O servidor Python da demonstração serve páginas sem a política explícita de cache, então o contador permanece em zero com essas fixtures.
+
+A meta usa o PSS do processo principal quando disponível e a estimativa da memória retida pelas abas e caches. Sob pressão, o Apollo limpa cache em RAM e hiberna as abas inativas menos recentes. Uma aba hibernada descarta o HTML e os comandos de pintura, conserva URL, histórico e rolagem, e recarrega ao ser selecionada. A aba ativa e aquelas com carregamento em curso ficam fora da hibernação. A meta pode ser excedida pelo consumo da janela ou por trabalho em andamento.
+
+Em um Linux com systemd e controlador de memória disponível para o usuário, o sistema pode aplicar um teto ao navegador e aos seus processos filhos. O painel mostra o teto efetivo detectado no cgroup. Compile antes de abrir o navegador no escopo:
+
+```sh
+cargo build --locked -p apollo-cli --features desktop
+systemd-run --user --scope -p MemoryMax=256M \
+  target/debug/apollo window-url http://127.0.0.1:8765/pagina-estilizada.html
+```
+
+Ao atingir o teto, o kernel pode encerrar processos do escopo. Esse controle é independente da meta ajustada no painel.
+
+## Verificação
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+cargo test --locked --workspace --all-features
+```
+
+Os testes unitários verificam atributos, entidades, Unicode, recuperação da árvore e limites de entrada. O teste da CLI roda a mesma página nos três modos e compara a saída textual esperada. Com o recurso `desktop`, a suíte também verifica geometria, cores rasterizadas em pixels selecionados e navegação entre as duas páginas locais. A suíte de rede usa servidores loopback e cobre redirecionamentos, limite de resposta, rejeição de certificado e recuperação de falha no transporte do IPC. Os testes de recursos cobrem separação e limpeza de cookies, cache por workspace, redução de cota entre instâncias e descarte e retomada de abas sob pressão.
+
+Licença [GPL-3.0-or-later](LICENSE).

@@ -1,0 +1,32 @@
+name: Pacote alfa
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Preparar ambiente Debian
+        run: docker build -f packaging/debian.Dockerfile -t apollo-alpha-build .
+      - name: Empacotar
+        run: |
+          mkdir -p dist
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e CARGO_HOME=/tmp/cargo -e APOLLO_BUILD_DIR=/tmp/apollo-target \
+            -v "$PWD:/apollo-src:ro" -v "$PWD/dist:/output" \
+            apollo-alpha-build bash scripts/package-alpha.sh /output
+      - name: Verificar binário e compilar fontes sem rede
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/apollo-src:ro" apollo-alpha-build \
+            bash scripts/verify-alpha.sh dist/*.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apollo-alpha-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
