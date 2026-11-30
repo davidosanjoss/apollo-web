@@ -10,7 +10,7 @@ pub(in crate::layout) struct Element<'a> {
     pub first_child: bool,
 }
 
-pub(super) struct Selector {
+pub(in crate::layout) struct Selector {
     first: Compound,
     rest: Vec<(Combinator, Compound)>,
 }
@@ -30,7 +30,7 @@ struct Compound {
 }
 
 impl Selector {
-    pub(super) fn parse(source: &str) -> Option<Self> {
+    pub(in crate::layout) fn parse(source: &str) -> Option<Self> {
         let source = source.trim_matches(html_space);
         if source.len() > 128 {
             return None;
@@ -68,7 +68,11 @@ impl Selector {
             })
     }
 
-    pub(super) fn matches(&self, current: Element<'_>, ancestors: &[Element<'_>]) -> bool {
+    pub(in crate::layout) fn matches(
+        &self,
+        current: Element<'_>,
+        ancestors: &[Element<'_>],
+    ) -> bool {
         let Some((_, target)) = self.rest.last() else {
             return self.first.matches(current);
         };

@@ -273,6 +273,10 @@ impl Session {
         deadline: Instant,
         limit: usize,
     ) -> Result<Vec<u8>, String> {
+        use apollo_engine::layout::assets::ResourceKind;
+        if kind == ResourceKind::Script && self.mode != Mode::Loopback {
+            return Err("Scripts externos exigem o modo local.".into());
+        }
         let _navigation = self.navigation.lock().map_err(|error| error.to_string())?;
         let connection = self
             .connection
@@ -282,6 +286,7 @@ impl Session {
         let mime = match kind {
             apollo_engine::layout::assets::ResourceKind::Css => "text/css",
             apollo_engine::layout::assets::ResourceKind::Png => "image/png",
+            apollo_engine::layout::assets::ResourceKind::Script => "text/javascript",
         };
         for _ in 0..=MAX_REDIRECTS {
             url = self.mode.resolve(origin, url.as_str())?;
@@ -296,6 +301,9 @@ impl Session {
                 .send()
                 .map_err(|error| error.without_url().to_string())?;
             if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if kind == ResourceKind::Script {
+                    return Err("Scripts externos exigem a URL final, sem redirecionamento.".into());
+                }
                 let location = response
                     .headers()
                     .get(LOCATION)
@@ -312,7 +320,12 @@ impl Session {
                 .get(CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.split(';').next())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case(mime));
+                .is_some_and(|value| {
+                    let value = value.trim();
+                    value.eq_ignore_ascii_case(mime)
+                        || kind == ResourceKind::Script
+                            && value.eq_ignore_ascii_case("application/javascript")
+                });
             if response.status().as_u16() != 200
                 || !accepted
                 || response
@@ -604,6 +617,35 @@ mod tests {
 
     fn html_response(headers: &str, html: &str) -> Vec<u8> {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{html}", html.len()).into_bytes()
+    }
+
+    #[test]
+    fn external_scripts_require_javascript_mime_and_disallow_redirects() {
+        use apollo_engine::layout::assets::ResourceKind;
+        let reply = |mime: &str, script: &str| {
+            format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{script}", script.len()).into_bytes()
+        };
+        let (base, server) = local_server(vec![
+            ("/redirect.js", b"HTTP/1.1 302 Found\r\nLocation: /blocked.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()),
+            ("/bad.js", reply("text/plain", "noop")),
+            ("/small.js", reply("text/javascript", "longer")),
+            ("/ok.js", reply("application/javascript; charset=utf-8", "accepted")),
+        ]);
+        let session = Session::new(None, 0, 0).unwrap();
+        let fetch = |path: &str, limit| {
+            session.resource(
+                &base,
+                base.join(path).unwrap(),
+                ResourceKind::Script,
+                Instant::now() + TIMEOUT,
+                limit,
+            )
+        };
+        assert!(fetch("redirect.js", 64).is_err());
+        assert!(fetch("bad.js", 64).is_err());
+        assert!(fetch("small.js", 4).is_err());
+        assert_eq!(fetch("ok.js", 64).unwrap(), b"accepted");
+        server.join().unwrap();
     }
 
     #[test]

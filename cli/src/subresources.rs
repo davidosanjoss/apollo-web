@@ -10,6 +10,8 @@ use std::{
 
 pub const MAX_WIRE: u64 = 26 * 1024 * 1024;
 const MAX_CSS: usize = 128 * 1024;
+pub const MAX_SCRIPT: usize = 64 * 1024;
+pub const SCRIPT_BUDGET: usize = 512 * 1024;
 const MAX_PNG: usize = 256 * 1024;
 const BATCH_BUDGET: usize = 768 * 1024;
 
@@ -17,6 +19,7 @@ const BATCH_BUDGET: usize = 768 * 1024;
 pub struct RenderInput {
     pub html: String,
     pub fetched: Vec<Fetched>,
+    pub script_base: Option<String>,
 }
 
 impl RenderInput {
@@ -24,6 +27,7 @@ impl RenderInput {
         Self {
             html,
             fetched: Vec::new(),
+            script_base: None,
         }
     }
     pub fn estimated_bytes(&self) -> u64 {
@@ -50,22 +54,92 @@ pub fn fetch(
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut budget = BATCH_BUDGET;
     let mut fetched = Vec::new();
+    let mut script_budget = SCRIPT_BUDGET;
     for resource in references.into_iter().take(MAX_RESOURCES) {
         let limit = budget.min(match resource.kind {
             ResourceKind::Css => MAX_CSS,
             ResourceKind::Png => MAX_PNG,
+            ResourceKind::Script => MAX_SCRIPT.min(script_budget),
         });
-        if deadline <= Instant::now() || limit == 0 {
+        if deadline <= Instant::now() {
             break;
+        }
+        if limit == 0 {
+            continue;
         }
         if let Ok(url) = session.mode().resolve(base, &resource.href)
             && let Ok(body) = session.resource(base, url, resource.kind, deadline, limit)
         {
             budget -= body.len();
+            if resource.kind == ResourceKind::Script {
+                script_budget -= body.len();
+            }
             fetched.push(Fetched { resource, body });
         }
     }
     fetched
+}
+
+pub fn fetch_module_graph(
+    session: &crate::network::Session,
+    renderer: &crate::worker::Renderer,
+    base: &Url,
+    input: &mut RenderInput,
+) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = SCRIPT_BUDGET;
+    for item in input
+        .fetched
+        .iter()
+        .filter(|item| item.resource.kind == ResourceKind::Script)
+    {
+        if let Ok(url) = session.mode().resolve(base, &item.resource.href) {
+            seen.insert(url.to_string());
+        }
+        budget = budget.saturating_sub(item.body.len());
+    }
+    for _ in 0..MAX_RESOURCES {
+        if Instant::now() >= deadline || seen.len() >= MAX_RESOURCES || budget == 0 {
+            break;
+        }
+        let Ok(missing) = renderer.missing_modules(input) else {
+            break;
+        };
+        let mut progress = false;
+        for href in missing {
+            if seen.len() == MAX_RESOURCES || budget == 0 || Instant::now() >= deadline {
+                break;
+            }
+            let Ok(url) = session.mode().resolve(base, &href) else {
+                continue;
+            };
+            let href = url.to_string();
+            if !seen.insert(href.clone()) {
+                continue;
+            }
+            if let Ok(body) = session.resource(
+                base,
+                url,
+                ResourceKind::Script,
+                deadline,
+                budget.min(MAX_SCRIPT),
+            ) {
+                budget -= body.len();
+                input.fetched.push(Fetched {
+                    resource: Resource {
+                        kind: ResourceKind::Script,
+                        href,
+                    },
+                    body,
+                });
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
 }
 
 pub fn decode(resources: Vec<Fetched>) -> Assets {

@@ -182,7 +182,7 @@ fn decode_entities(input: &str) -> String {
     output
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
     Element {
         name: String,

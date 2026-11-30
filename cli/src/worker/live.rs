@@ -232,8 +232,13 @@ pub fn run() -> Result<(), String> {
         return Err("Sessão JavaScript sem documento inicial.".into());
     };
     let mut nodes = apollo_engine::parse(&document.html).map_err(|error| error.to_string())?;
+    let mut scripts = DocumentScripts::start(
+        &mut nodes,
+        document.script_base.as_deref(),
+        &document.fetched,
+    )
+    .ok();
     let mut assets = subresources::decode(document.fetched);
-    let mut scripts = DocumentScripts::start(&mut nodes).ok();
     loop {
         assets.scripting = scripts.is_some();
         let mut page =

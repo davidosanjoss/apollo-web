@@ -11,6 +11,7 @@ pub const MAX_TOTAL_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 pub enum ResourceKind {
     Css,
     Png,
+    Script,
 }
 
 #[derive(Debug, Hash, PartialEq, Eq)]
@@ -47,13 +48,13 @@ pub struct Assets {
     pub image_keys: HashMap<String, usize>,
 }
 
-pub fn discover(nodes: &[Node]) -> Vec<Resource> {
+pub fn discover(nodes: &[Node], scripting: bool) -> Vec<Resource> {
     let mut found = Vec::new();
-    discover_into(nodes, &mut found);
+    discover_into(nodes, &mut found, scripting);
     found
 }
 
-fn discover_into(nodes: &[Node], found: &mut Vec<Resource>) {
+fn discover_into(nodes: &[Node], found: &mut Vec<Resource>, scripting: bool) {
     for node in nodes {
         if found.len() == MAX_RESOURCES {
             break;
@@ -69,6 +70,9 @@ fn discover_into(nodes: &[Node], found: &mut Vec<Resource>) {
                     attr(attrs, "href").map(|href| (ResourceKind::Css, href))
                 }
                 "img" => attr(attrs, "src").map(|src| (ResourceKind::Png, src)),
+                "script" if scripting && script_type(attrs).is_some() => {
+                    attr(attrs, "src").map(|src| (ResourceKind::Script, src))
+                }
                 "template" | "script" => continue,
                 _ => None,
             };
@@ -84,7 +88,7 @@ fn discover_into(nodes: &[Node], found: &mut Vec<Resource>) {
                     href: href.to_owned(),
                 });
             }
-            discover_into(children, found);
+            discover_into(children, found, scripting);
         }
     }
 }
@@ -99,4 +103,17 @@ pub(super) fn stylesheet(attrs: &[(String, String)]) -> bool {
                 .any(|token| token.eq_ignore_ascii_case("alternate"))
     }) && attr(attrs, "media")
         .is_none_or(|value| value.is_empty() || value == "all" || value == "screen")
+}
+
+/// Returns whether a supported script element is a module.
+pub fn script_type(attrs: &[(String, String)]) -> Option<bool> {
+    let kind = attr(attrs, "type")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "" | "text/javascript" | "application/javascript" => Some(false),
+        "module" => Some(true),
+        _ => None,
+    }
 }

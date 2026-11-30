@@ -1,7 +1,7 @@
 use super::Color;
 use crate::{Node, is_block};
 
-mod selector;
+pub(super) mod selector;
 pub(super) use selector::Element;
 use selector::Selector;
 

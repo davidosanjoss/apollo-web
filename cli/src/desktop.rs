@@ -813,9 +813,17 @@ impl Remote {
                     None => {
                         renderer.probe()?;
                         let (url, html) = session.fetch(url, matches!(action, Action::Reload))?;
-                        let references = renderer.discover(&html)?;
+                        let references = renderer.discover(&html, scripting)?;
                         let fetched = subresources::fetch(&session, &url, references);
-                        (url, std::sync::Arc::new(RenderInput { html, fetched }))
+                        let mut input = RenderInput {
+                            html,
+                            fetched,
+                            script_base: scripting.then(|| url.to_string()),
+                        };
+                        if scripting {
+                            subresources::fetch_module_graph(&session, &renderer, &url, &mut input);
+                        }
+                        (url, std::sync::Arc::new(input))
                     }
                 };
                 let (live, page) = if let Some(live) = live {

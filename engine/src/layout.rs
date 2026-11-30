@@ -3,6 +3,7 @@
 pub mod assets;
 mod css;
 pub mod forms;
+pub mod query;
 use forms::{Control, ControlKind, Form, MAX_CONTROLS};
 
 use assets::{Assets, Bitmap};

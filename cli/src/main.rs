@@ -64,7 +64,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "desktop")]
     if mode == "--discover-worker" {
-        return worker::discover_child().map_err(Into::into);
+        return worker::discover_child(path == "1").map_err(Into::into);
+    }
+    #[cfg(feature = "desktop")]
+    if mode == "--module-worker" {
+        return worker::module_child().map_err(Into::into);
     }
     #[cfg(feature = "desktop")]
     if mode == "--live-worker" {

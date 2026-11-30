@@ -1,35 +1,42 @@
-((read, write, schedule, cancel) => {
+((read, write, lookup, select, schedule, cancel) => {
     "use strict";
     const elements = new Map();
     const listeners = new Map();
     const readyListeners = new Set();
     let readyState = "loading";
     const timeouts = new Map();
+    function element(handle) {
+        if (handle == null) return null;
+        if (!elements.has(handle)) {
+            elements.set(handle, {
+                onclick: null,
+                get isConnected() { return read(handle, "text") != null; },
+                get textContent() { return read(handle, "text") ?? null; },
+                set textContent(value) { write(handle, "text", String(value)); },
+                get className() { return read(handle, "class") ?? ""; },
+                set className(value) { write(handle, "class", String(value)); },
+                addEventListener(type, listener) {
+                    if (type !== "click" || typeof listener !== "function") return;
+                    if (!listeners.has(handle)) listeners.set(handle, new Set());
+                    listeners.get(handle).add(listener);
+                },
+                removeEventListener(type, listener) {
+                    if (type === "click") listeners.get(handle)?.delete(listener);
+                },
+            });
+        }
+        return elements.get(handle);
+    }
+    function query(selector) {
+        const matches = select(String(selector));
+        if (matches == null) throw new SyntaxError("Seletor CSS inválido ou fora do subconjunto.");
+        return matches;
+    }
     const document = Object.freeze({
         get readyState() { return readyState; },
-        getElementById(value) {
-            const id = String(value);
-            if (read(id, "text") == null) return null;
-            if (!elements.has(id)) {
-                elements.set(id, {
-                    id,
-                    onclick: null,
-                    get textContent() { return read(id, "text"); },
-                    set textContent(value) { write(id, "text", String(value)); },
-                    get className() { return read(id, "class"); },
-                    set className(value) { write(id, "class", String(value)); },
-                    addEventListener(type, listener) {
-                        if (type !== "click" || typeof listener !== "function") return;
-                        if (!listeners.has(id)) listeners.set(id, new Set());
-                        listeners.get(id).add(listener);
-                    },
-                    removeEventListener(type, listener) {
-                        if (type === "click") listeners.get(id)?.delete(listener);
-                    },
-                });
-            }
-            return elements.get(id);
-        },
+        getElementById(value) { return element(lookup(String(value))); },
+        querySelector(selector) { return element(query(selector)[0]); },
+        querySelectorAll(selector) { return query(selector).map(element); },
         addEventListener(type, listener) {
             if (type === "DOMContentLoaded" && readyState !== "complete" && typeof listener === "function") {
                 readyListeners.add(listener);
@@ -71,12 +78,13 @@
             readyState = "complete";
             return;
         }
-        const target = document.getElementById(id);
+        const handle = lookup(id);
+        const target = element(handle);
         if (!target) return;
         const event = Object.freeze({ type: "click", target, currentTarget: target });
         if (typeof target.onclick === "function") target.onclick.call(target, event);
-        for (const listener of Array.from(listeners.get(id) ?? [])) {
-            if (listeners.get(id)?.has(listener)) listener.call(target, event);
+        for (const listener of Array.from(listeners.get(handle) ?? [])) {
+            if (listeners.get(handle)?.has(listener)) listener.call(target, event);
         }
     };
 })

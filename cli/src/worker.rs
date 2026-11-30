@@ -45,6 +45,7 @@ impl Renderer {
     pub fn audit(&self) -> Result<(), String> {
         let input = RenderInput {
             html: "<img src='audit.png'>".into(),
+            script_base: None,
             fetched: vec![Fetched {
                 resource: Resource {
                     kind: assets::ResourceKind::Png,
@@ -125,16 +126,36 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn discover(&self, html: &str) -> Result<Vec<Resource>, String> {
+    pub fn discover(&self, html: &str, scripting: bool) -> Result<Vec<Resource>, String> {
         let mut command = self.command();
-        command.args(["--discover-worker", "1"]);
+        command.args(["--discover-worker", if scripting { "1" } else { "0" }]);
         let response = exchange(command, html.as_bytes())?;
         let resources: Vec<Resource> =
             serde_json::from_slice(&response).map_err(|_| "Manifesto IPC inválido.")?;
-        if resources.len() > MAX_RESOURCES || resources.iter().any(|item| item.href.len() > 8192) {
+        if resources.len() > MAX_RESOURCES
+            || resources.iter().any(|item| {
+                item.href.len() > 8192 || !scripting && item.kind == assets::ResourceKind::Script
+            })
+        {
             return Err("Manifesto IPC acima dos limites.".into());
         }
         Ok(resources)
+    }
+
+    pub fn missing_modules(&self, input: &RenderInput) -> Result<Vec<String>, String> {
+        let mut command = self.command();
+        command.args(["--module-worker", "1"]);
+        let request = serde_json::to_vec(input).map_err(|error| error.to_string())?;
+        if request.len() as u64 > subresources::MAX_WIRE {
+            return Err("Pedido IPC acima do limite.".into());
+        }
+        let response = exchange(command, &request)?;
+        let urls: Vec<String> =
+            serde_json::from_slice(&response).map_err(|_| "Manifesto de módulos inválido.")?;
+        if urls.len() > MAX_RESOURCES || urls.iter().any(|url| url.len() > 8192) {
+            return Err("Manifesto de módulos acima do limite.".into());
+        }
+        Ok(urls)
     }
 
     pub fn render(&self, input: &RenderInput, width: i32) -> Result<Page, String> {
@@ -282,15 +303,23 @@ pub fn run(width: &str) -> Result<(), String> {
     serde_json::to_writer(output, &page).map_err(|error| error.to_string())
 }
 
-pub fn discover_child() -> Result<(), String> {
+pub fn discover_child(scripting: bool) -> Result<(), String> {
     let mut html = String::new();
     io::stdin()
         .take(MAX_INPUT_BYTES as u64 + 1)
         .read_to_string(&mut html)
         .map_err(|error| error.to_string())?;
     let nodes = apollo_engine::parse(&html).map_err(|error| error.to_string())?;
-    serde_json::to_writer(io::stdout().lock(), &assets::discover(&nodes))
+    serde_json::to_writer(io::stdout().lock(), &assets::discover(&nodes, scripting))
         .map_err(|error| error.to_string())
+}
+
+pub fn module_child() -> Result<(), String> {
+    let bytes = subresources::read_wire()?;
+    let input: RenderInput =
+        serde_json::from_slice(&bytes).map_err(|_| "Pedido de módulos inválido.")?;
+    let urls = crate::javascript::missing_modules(&input)?;
+    serde_json::to_writer(io::stdout().lock(), &urls).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
