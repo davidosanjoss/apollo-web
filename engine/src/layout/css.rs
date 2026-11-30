@@ -8,7 +8,7 @@ use selector::{Key, Selector};
 
 /// Selectors kept after parsing; large news portals ship a few thousand.
 const MAX_RULES: usize = 8192;
-const PROPERTY_COUNT: usize = 23;
+const PROPERTY_COUNT: usize = 24;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -78,6 +78,9 @@ pub(super) struct Style {
     pub(super) invisible: bool,
     pub(super) transparent: bool,
     pub(super) fixed: bool,
+    /// `text-decoration`, inherited so `a { text-decoration: none }` reaches
+    /// the words inside nested elements. `None` underlines only links.
+    pub(super) underline: Option<bool>,
 }
 
 impl Default for Style {
@@ -100,6 +103,7 @@ impl Default for Style {
             invisible: false,
             transparent: false,
             fixed: false,
+            underline: None,
         }
     }
 }
@@ -123,6 +127,7 @@ enum Property {
     Invisible(bool),
     Transparent(bool),
     Fixed(bool),
+    Underline(Option<bool>),
 }
 
 impl Property {
@@ -145,6 +150,7 @@ impl Property {
             Self::Invisible(_) => 20,
             Self::Transparent(_) => 21,
             Self::Fixed(_) => 22,
+            Self::Underline(_) => 23,
         }
     }
 
@@ -167,6 +173,7 @@ impl Property {
             Self::Invisible(value) => style.invisible = value,
             Self::Transparent(value) => style.transparent = value,
             Self::Fixed(value) => style.fixed = value,
+            Self::Underline(value) => style.underline = value,
         }
     }
 }
@@ -189,6 +196,8 @@ pub(super) struct Stylesheet {
     /// Rule indices grouped by the rightmost id, class or tag of the selector.
     index: HashMap<String, Vec<u32>>,
     universal: Vec<u32>,
+    /// Cosmetic filters: matching elements are removed, overriding the page.
+    hidden: Vec<Selector>,
 }
 
 /// Raw rules in source order, before custom properties are substituted.
@@ -202,6 +211,7 @@ impl Stylesheet {
     pub(super) fn from_document(
         nodes: &[Node],
         external: &HashMap<String, String>,
+        hidden: &[String],
         viewport: i32,
     ) -> Self {
         let mut source = Source::default();
@@ -228,6 +238,11 @@ impl Stylesheet {
                 }
             }
         }
+        sheet.hidden = hidden
+            .iter()
+            .take(super::assets::MAX_HIDDEN)
+            .filter_map(|selector| Selector::parse(selector))
+            .collect();
         // A stable sort keeps source order among selectors of equal specificity.
         sheet.rules.sort_by_key(|rule| rule.selector.specificity());
         for (position, rule) in sheet.rules.iter().enumerate() {
@@ -257,6 +272,7 @@ impl Stylesheet {
         let mut style = Style {
             color: inherited.color,
             size: inherited.size,
+            underline: inherited.underline,
             ..Style::default()
         };
         if is_block(name) || matches!(name, "html" | "body" | "pre" | "nav" | "aside") {
@@ -308,7 +324,14 @@ impl Stylesheet {
                 property.apply(&mut style);
             }
         }
-        if style.invisible || style.transparent || style.fixed {
+        if style.invisible
+            || style.transparent
+            || style.fixed
+            || self
+                .hidden
+                .iter()
+                .any(|selector| selector.matches(element, ancestors))
+        {
             style.display = Display::None;
         }
         style
@@ -543,20 +566,50 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
             } < 0.05,
         ),
         "position" => Property::Fixed(value == "fixed"),
+        "text-decoration" | "text-decoration-line" => Property::Underline(match value {
+            "none" => Some(false),
+            _ if value.contains("underline") => Some(true),
+            _ => return None,
+        }),
+        "flex-basis" if value == "auto" || value == "content" => Property::ZeroBasis(false),
+        "flex-basis" => {
+            let basis = width(value, viewport)?;
+            return Some([
+                Some(Property::Width(Some(basis))),
+                Some(Property::ZeroBasis(false)),
+                None,
+                None,
+            ]);
+        }
         "background-color" | "background" if transparent(value) => Property::Background(None),
         "background-color" => Property::Background(Some(color(value)?)),
         "background" => Property::Background(Some(tokens(value).find_map(color)?)),
         "font-size" => Property::Size(font_size(value, viewport)?),
         "flex" => {
-            let grow = match value {
-                "auto" => 1,
-                "none" => 0,
-                _ => growth(value.split_ascii_whitespace().next()?)?,
+            let mut parts = value.split_ascii_whitespace();
+            let first = parts.next()?;
+            let (grow, basis) = match first {
+                "auto" => (1, Some("auto")),
+                "none" => (0, Some("auto")),
+                _ => (growth(first)?, parts.last()),
+            };
+            // `flex: 1` has a zero basis; `flex: 0 0 66%` sizes the item.
+            let basis = match basis {
+                None | Some("0" | "0px" | "0%") => None,
+                Some("auto" | "content") => {
+                    return Some([
+                        Some(Property::FlexGrow(grow)),
+                        Some(Property::ZeroBasis(false)),
+                        None,
+                        None,
+                    ]);
+                }
+                Some(basis) => Some(width(basis, viewport)?),
             };
             return Some([
                 Some(Property::FlexGrow(grow)),
-                Some(Property::ZeroBasis(value != "auto" && value != "none")),
-                None,
+                Some(Property::ZeroBasis(basis.is_none())),
+                basis.map(|basis| Property::Width(Some(basis))),
                 None,
             ]);
         }
@@ -830,7 +883,7 @@ mod tests {
 
     fn sheet(css: &str, viewport: i32) -> Stylesheet {
         let nodes = crate::parse(&format!("<style>{css}</style>")).unwrap();
-        Stylesheet::from_document(&nodes, &HashMap::new(), viewport)
+        Stylesheet::from_document(&nodes, &HashMap::new(), &[], viewport)
     }
 
     fn style(sheet: &Stylesheet, name: &str, class: &str) -> Style {
@@ -902,6 +955,33 @@ mod tests {
             first_child: false,
         };
         assert!(sheet.style(curtain, &[], Style::default()).display == Display::None);
+    }
+
+    #[test]
+    fn flex_basis_sizes_items_and_decoration_is_inherited() {
+        let css = ".main { flex: 0 0 66% } .side { flex: 1 } .auto { flex: auto }
+            .plain { text-decoration: none } .sized { flex-basis: 200px }";
+        let sheet = sheet(css, 800);
+        let main = style(&sheet, "div", "main");
+        assert_eq!(main.width.map(|width| width.resolve(600)), Some(396));
+        assert!(!main.zero_basis && main.flex_grow == 0);
+        let side = style(&sheet, "div", "side");
+        assert!(side.zero_basis && side.flex_grow == 1 && side.width.is_none());
+        assert!(!style(&sheet, "div", "auto").zero_basis);
+        assert_eq!(
+            style(&sheet, "div", "sized")
+                .width
+                .map(|width| width.resolve(0)),
+            Some(200)
+        );
+        let plain = style(&sheet, "a", "plain");
+        let attrs = Vec::new();
+        let child = Element {
+            name: "span",
+            attrs: &attrs,
+            first_child: true,
+        };
+        assert_eq!(sheet.style(child, &[], plain).underline, Some(false));
     }
 
     #[test]

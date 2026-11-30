@@ -87,6 +87,30 @@ impl Shield {
     }
 }
 
+impl Shield {
+    /// Selectors to hide on a page: rules for its host plus generic rules for
+    /// the classes and ids it uses, unless the lists exempt the site.
+    pub fn hidden(&self, url: &Url, classes: &[String], ids: &[String]) -> Vec<String> {
+        let mut selectors = std::collections::BTreeSet::new();
+        for engine in &self.engines {
+            let resources = engine.url_cosmetic_resources(url.as_str());
+            if !resources.generichide {
+                selectors.extend(engine.hidden_class_id_selectors(
+                    classes,
+                    ids,
+                    &resources.exceptions,
+                ));
+            }
+            selectors.extend(resources.hide_selectors);
+        }
+        selectors
+            .into_iter()
+            .filter(|selector| selector.len() <= 256)
+            .take(apollo_engine::layout::assets::MAX_HIDDEN)
+            .collect()
+    }
+}
+
 fn request_type(kind: ResourceKind) -> &'static str {
     match kind {
         ResourceKind::Css => "stylesheet",
@@ -212,7 +236,7 @@ pub fn update() -> Result<String, String> {
         let added = set.add_filter_list(
             text,
             ParseOptions {
-                rule_types: RuleTypes::NetworkOnly,
+                rule_types: RuleTypes::All,
                 ..Default::default()
             },
         );
@@ -295,6 +319,24 @@ mod tests {
         );
         assert!(!third_party(&url("https://img.news.example/a.png"), &page));
         assert!(third_party(&url("https://cdn.other.example/a.png"), &page));
+    }
+
+    #[test]
+    fn hides_generic_and_site_specific_ad_containers() {
+        let shield = Shield::from_rules(
+            "##.ad-slot\n###banner\nnews.example##.promo\nnews.example#@#.ad-slot",
+            "",
+        );
+        let classes = ["ad-slot".to_owned(), "story".to_owned()];
+        let ids = ["banner".to_owned()];
+        let other = Url::parse("https://other.example/").unwrap();
+        let mut hidden = shield.hidden(&other, &classes, &ids);
+        hidden.sort();
+        assert_eq!(hidden, ["#banner", ".ad-slot"]);
+        let news = Url::parse("https://news.example/").unwrap();
+        let mut hidden = shield.hidden(&news, &classes, &ids);
+        hidden.sort();
+        assert_eq!(hidden, ["#banner", ".promo"]);
     }
 
     #[test]

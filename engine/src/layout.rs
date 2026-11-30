@@ -49,6 +49,8 @@ pub enum Paint {
         size: u16,
         color: Color,
         link: Option<usize>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        underline: bool,
     },
 }
 
@@ -257,7 +259,8 @@ pub fn layout_with_assets(
     width: i32,
     measure: impl FnMut(&str, u16) -> i32,
 ) -> Page {
-    let sheet = Stylesheet::from_document(nodes, &assets.styles, width.clamp(1, 8192));
+    let sheet =
+        Stylesheet::from_document(nodes, &assets.styles, &assets.hidden, width.clamp(1, 8192));
     let mut state = Layout {
         page: Page {
             commands: Vec::new(),
@@ -650,19 +653,24 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
         {
             bitmap.width as i32 + padding
         } else {
+            // Approximates the max-content width with the longest of the first
+            // lines, so a column that starts with a short label still gets
+            // its share of the row.
             let contents = crate::render_text(std::slice::from_ref(node));
-            let sample: String = contents
+            let widest = contents
                 .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(256)
-                .collect();
-            if sample.is_empty() {
-                padding
-            } else {
-                (self.measure)(&sample, style.size).clamp(0, 8192) + padding
-            }
+                .take(16)
+                .map(|line| {
+                    let sample: String = line.chars().take(256).collect();
+                    if sample.is_empty() {
+                        0
+                    } else {
+                        (self.measure)(&sample, style.size).clamp(0, 8192)
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            widest + padding
         };
         if let Some(max) = style.max_width {
             width = width.min(outer(max.resolve(available)));
@@ -786,6 +794,7 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
             size: style.size,
             color: style.color,
             link,
+            underline: style.underline.unwrap_or(link.is_some()),
         });
     }
 }
@@ -1014,7 +1023,8 @@ mod tests {
                     value: "a".into(),
                     size: 16,
                     color: Color(28, 33, 39),
-                    link: None
+                    link: None,
+                    underline: false,
                 },
             ]
         );
@@ -1066,6 +1076,7 @@ mod tests {
                     size: 16,
                     color: Color(26, 81, 167),
                     link: Some(0),
+                    underline: true,
                 },
                 Paint::Text {
                     bounds: Rect {
@@ -1078,6 +1089,7 @@ mod tests {
                     size: 16,
                     color: Color(26, 81, 167),
                     link: Some(0),
+                    underline: true,
                 },
             ]
         );

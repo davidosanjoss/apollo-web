@@ -47,6 +47,7 @@ impl Renderer {
         let input = RenderInput {
             html: "<img src='audit.png'>".into(),
             script_base: None,
+            hidden: Vec::new(),
             fetched: vec![Fetched {
                 resource: Resource {
                     kind: assets::ResourceKind::Image,
@@ -127,20 +128,26 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn discover(&self, html: &str, scripting: bool) -> Result<Vec<Resource>, String> {
+    pub fn discover(&self, html: &str, scripting: bool) -> Result<assets::Discovery, String> {
         let mut command = self.command();
         command.args(["--discover-worker", if scripting { "1" } else { "0" }]);
         let response = exchange(command, html.as_bytes())?;
-        let resources: Vec<Resource> =
+        let discovery: assets::Discovery =
             serde_json::from_slice(&response).map_err(|_| "Manifesto IPC inválido.")?;
-        if resources.len() > MAX_RESOURCES
-            || resources.iter().any(|item| {
+        let names = |names: &[String]| {
+            names.len() > assets::MAX_NAMES
+                || names.iter().any(|name| name.len() > assets::MAX_NAME_BYTES)
+        };
+        if discovery.resources.len() > MAX_RESOURCES
+            || discovery.resources.iter().any(|item| {
                 item.href.len() > 8192 || !scripting && item.kind == assets::ResourceKind::Script
             })
+            || names(&discovery.classes)
+            || names(&discovery.ids)
         {
             return Err("Manifesto IPC acima dos limites.".into());
         }
-        Ok(resources)
+        Ok(discovery)
     }
 
     pub fn missing_modules(&self, input: &RenderInput) -> Result<Vec<String>, String> {
@@ -296,7 +303,11 @@ pub fn run(width: &str) -> Result<(), String> {
     let request: RenderInput =
         serde_json::from_slice(&bytes).map_err(|_| "Pedido IPC inválido.")?;
     let nodes = apollo_engine::parse(&request.html).map_err(|error| error.to_string())?;
-    let page = super::desktop::render_worker(&nodes, subresources::decode(request.fetched), width)?;
+    let page = super::desktop::render_worker(
+        &nodes,
+        subresources::decode(request.fetched, request.hidden),
+        width,
+    )?;
     let mut output = io::stdout().lock();
     output
         .write_all(&PROTOCOL)
@@ -311,8 +322,11 @@ pub fn discover_child(scripting: bool) -> Result<(), String> {
         .read_to_string(&mut html)
         .map_err(|error| error.to_string())?;
     let nodes = apollo_engine::parse(&html).map_err(|error| error.to_string())?;
-    serde_json::to_writer(io::stdout().lock(), &assets::discover(&nodes, scripting))
-        .map_err(|error| error.to_string())
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &assets::discover_document(&nodes, scripting),
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub fn module_child() -> Result<(), String> {

@@ -1,10 +1,10 @@
-! Version: 202611302040
+! Version: 202611302101
 ! Title: EasyPrivacy
-! Last modified: 30 Nov 2026 20:40 UTC
+! Last modified: 30 Nov 2026 21:01 UTC
 ! Homepage: https://easylist.to/
 ! Licence: https://easylist.to/pages/licence.html
 ! Source: https://easylist.to/easylist/easyprivacy.txt
-! Apollo Web: somente regras de rede (comentários e filtros cosméticos removidos).
+! Apollo Web: regras de rede e de ocultação (comentários, scriptlets e filtros procedurais removidos).
 &&sub19=undefined&sub20=undefined
 &action=js_stats
 &ev=PageView&
@@ -17932,6 +17932,8 @@ $third-party,xmlhttprequest,domain=opensubtitles.org
 ||bing.com/fd/ls/lsp.aspx
 ||bing.com^*/glinkping.aspx$ping,xmlhttprequest
 ||bing.com^*/GLinkPingPost.aspx$ping,xmlhttprequest
+###cxense-recs-in-article
+##.embed-responsive-trendmd
 ||aliyuncs.com/r.png
 ||gj.mmstat.com^
 ||oneid.mmstat.com^
@@ -18257,11 +18259,15 @@ $csp=child-src 'none'; frame-src *; worker-src 'none',domain=thepiratebay.org|vi
 ||targetfax.com^$redirect=noopjs,script
 ||ubiquitoussea.com^$redirect=noopjs,script
 ||unloadyourself.com^$redirect=noopjs,script
+anikore.jp##html[class^="loading"]:style(visibility: visible !important;)
 ||void.nicopr.fr/rec$method=POST
 ||googletagmanager.com/gtag/js$important,redirect=googletagmanager_gtm.js,script,xmlhttprequest,domain=redstoneonline.jp
 ||clarity.ms/tag/$important,script,domain=phileweb.com
+e-begin.jp##.inviewSection:not(.is-show):style(transform: translateY(0) !important; opacity: 1 !important;)
+mustar.meitetsu.co.jp##body[style="opacity: 0;"]:style(opacity: 1 !important;)
 ||googletagmanager.com/gtm.js$important,domain=mustar.meitetsu.co.jp
 ||ncbi.nlm.nih.gov/core/pinger/pinger.js
+bitdefender.com##body[style="opacity: 0;"]:style(opacity: 1 !important;)
 ||sstats.bitdefender.com^$important,redirect=noop.txt,xmlhttprequest
 ||r10s.jp/com/img/home/t.gif?$image,important,redirect=1x1.gif,domain=24.rakuten.co.jp
 ||googletagmanager.com/gtm.js$important,domain=nexon.com

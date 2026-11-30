@@ -851,14 +851,20 @@ impl Remote {
                     None => {
                         renderer.probe()?;
                         let (url, html) = session.fetch(url, matches!(action, Action::Reload))?;
-                        let references = renderer.discover(&html, scripting)?;
+                        let discovery = renderer.discover(&html, scripting)?;
+                        let hidden = if protect {
+                            session.hidden_selectors(&url, &discovery.classes, &discovery.ids)
+                        } else {
+                            Vec::new()
+                        };
                         let (fetched, count) =
-                            subresources::fetch(&session, &url, references, protect);
+                            subresources::fetch(&session, &url, discovery.resources, protect);
                         blocked = Some(count);
                         let mut input = RenderInput {
                             html,
                             fetched,
                             script_base: scripting.then(|| url.to_string()),
+                            hidden,
                         };
                         if scripting {
                             subresources::fetch_module_graph(&session, &renderer, &url, &mut input);
@@ -1068,11 +1074,11 @@ fn paint(
                 value,
                 size,
                 color,
-                link,
+                underline,
                 ..
             } => {
                 let height = text(canvas, fonts.get(*size)?, value, *color, bounds.x, y)?;
-                if link.is_some() {
+                if *underline {
                     canvas.set_draw_color(sdl_color(*color));
                     canvas.draw_line(
                         (bounds.x, y + height),

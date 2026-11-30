@@ -65,9 +65,68 @@ impl Bitmap {
 #[derive(Clone, Default)]
 pub struct Assets {
     pub scripting: bool,
+    /// Element-hiding selectors from the shield's cosmetic filters.
+    pub hidden: Vec<String>,
     pub styles: HashMap<String, String>,
     pub images: Vec<Bitmap>,
     pub image_keys: HashMap<String, usize>,
+}
+
+/// Limits for the class and id names a document reports to the shield.
+pub const MAX_NAMES: usize = 4096;
+pub const MAX_NAME_BYTES: usize = 128;
+pub const MAX_HIDDEN: usize = 4096;
+
+/// What the main process needs from a document before rendering it.
+#[derive(Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Discovery {
+    pub resources: Vec<Resource>,
+    pub classes: Vec<String>,
+    pub ids: Vec<String>,
+}
+
+/// Collects subresources plus the distinct class and id names, which select
+/// the generic element-hiding rules that apply to this page.
+pub fn discover_document(nodes: &[Node], scripting: bool) -> Discovery {
+    let mut classes = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
+    names(nodes, &mut classes, &mut ids);
+    Discovery {
+        resources: discover(nodes, scripting),
+        classes: classes.into_iter().collect(),
+        ids: ids.into_iter().collect(),
+    }
+}
+
+fn names(
+    nodes: &[Node],
+    classes: &mut std::collections::BTreeSet<String>,
+    ids: &mut std::collections::BTreeSet<String>,
+) {
+    for node in nodes {
+        if let Node::Element {
+            attrs, children, ..
+        } = node
+        {
+            let short = |name: &&str| !name.is_empty() && name.len() <= MAX_NAME_BYTES;
+            if let Some(id) = attr(attrs, "id").filter(short)
+                && ids.len() < MAX_NAMES
+            {
+                ids.insert(id.to_owned());
+            }
+            for class in attr(attrs, "class")
+                .unwrap_or_default()
+                .split(crate::html_space)
+                .filter(short)
+            {
+                if classes.len() < MAX_NAMES {
+                    classes.insert(class.to_owned());
+                }
+            }
+            names(children, classes, ids);
+        }
+    }
 }
 
 pub fn discover(nodes: &[Node], scripting: bool) -> Vec<Resource> {

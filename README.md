@@ -72,7 +72,7 @@ cargo run --locked -p apollo-cli --features desktop -- window-url http://127.0.0
 
 Use `Tab` e `Shift+Tab` para mover o foco, `Enter` para ativar o controle selecionado, `Backspace` para voltar e `Alt+→` para avançar. No campo do formulário, escreva o valor e confirme com `Enter`. Depois selecione **Enviar** e pressione `Enter` novamente.
 
-O navegador aceita até 12 referências por documento, com 128 KiB por CSS, 256 KiB por PNG comprimido e 768 KiB no total. A busca dos recursos compartilha um prazo de quatro segundos. O renderizador decodifica as imagens com limite de 256 mil pixels por imagem e 2 MiB no total em RGBA. A página usa o texto alternativo se uma imagem estiver ausente ou for recusada.
+O navegador aceita até 64 referências por documento, com 128 KiB por CSS, 512 KiB por imagem comprimida e 6 MiB no total. Até seis buscas rodam ao mesmo tempo, sob um prazo comum de quatro segundos. O renderizador reconhece PNG e JPEG pela assinatura do arquivo e reduz cada imagem a no máximo 256 mil pixels, com 16 MiB de RGBA por página. Para páginas com carregamento tardio, o motor usa `data-src` ou a opção de `srcset` mais próxima de 640 px quando `src` falta ou é um marcador `data:`. Os atributos `width` e `height` de `<img>` definem o tamanho quando o CSS não define. A página usa o texto alternativo se uma imagem estiver ausente ou for recusada.
 
 Para experimentar a Web pública, use o modo separado:
 
@@ -80,7 +80,7 @@ Para experimentar a Web pública, use o modo separado:
 cargo run --locked -p apollo-cli --features desktop -- window-web https://example.com/
 ```
 
-O diagnóstico da sandbox precisa passar antes de abrir a janela pública e verifica também a decodificação PNG no processo isolado. O modo usa HTTPS na porta 443, sem proxy, e recusa nomes locais ou endereços privados e especiais retornados pelo DNS. Links acionados pelo usuário podem abrir outro domínio HTTPS. Recursos, formulários e redirecionamentos mantêm a origem. Os caches do modo público usam um diretório separado dos caches de loopback. [Política de segurança](SECURITY.md)
+O diagnóstico da sandbox precisa passar antes de abrir a janela pública e verifica também a decodificação PNG no processo isolado. O modo usa HTTPS na porta 443, sem proxy, e recusa nomes locais ou endereços privados e especiais retornados pelo DNS. Links acionados pelo usuário podem abrir outro domínio HTTPS. CSS e imagens podem vir de outros domínios HTTPS públicos e passam pelo [escudo](#escudo-de-anúncios-e-rastreadores). Formulários e redirecionamentos da página mantêm a origem. Os caches do modo público usam um diretório separado dos caches de loopback. [Política de segurança](SECURITY.md)
 
 ## Barra de navegação
 
@@ -115,7 +115,7 @@ No modo `window-web`, o navegador aceita CSS e imagens de outros domínios HTTPS
 
 A barra mostra quantos anúncios e rastreadores foram bloqueados na página. `F12` pausa o escudo na aba atual e recarrega a página. Pressione de novo para reativar.
 
-As listas ficam em [`filters/`](filters/README.md), apenas com regras de rede. Sem JavaScript na Web pública, filtros cosméticos e scriptlets não teriam efeito. A compilação converte as listas para o formato binário do [adblock-rust](https://github.com/brave/adblock-rust), que o executável embute e carrega em cerca de 2 ms, com cerca de 6 MiB de memória. Para usar listas mais recentes sem recompilar, execute:
+As listas ficam em [`filters/`](filters/README.md), com regras de rede e de ocultação de elementos. Antes de desenhar, o renderizador informa as classes e os ids da página, e o escudo responde com os seletores de anúncio que devem sumir, como caixas de publicidade vazias. Sem JavaScript na Web pública, scriptlets e filtros procedurais não teriam efeito e ficam de fora. A compilação converte as listas para o formato binário do [adblock-rust](https://github.com/brave/adblock-rust), que o executável embute e carrega em cerca de 2 ms, com cerca de 6 MiB de memória. O motor do Apollo original, com as listas dele, ocupa cerca de 18 MiB e leva 25 ms. Para usar listas mais recentes sem recompilar, execute:
 
 ```sh
 cargo run --locked -p apollo-cli --features desktop -- update-filters

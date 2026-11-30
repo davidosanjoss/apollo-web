@@ -1,7 +1,7 @@
 use crate::network::Blocked;
 use apollo_engine::layout::assets::{
-    Assets, Bitmap, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES,
-    Resource, ResourceKind,
+    Assets, Bitmap, MAX_HIDDEN, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_RESOURCES,
+    MAX_TOTAL_IMAGE_BYTES, Resource, ResourceKind,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,9 @@ pub struct RenderInput {
     pub html: String,
     pub fetched: Vec<Fetched>,
     pub script_base: Option<String>,
+    /// Element-hiding selectors chosen by the shield for this page.
+    #[serde(default)]
+    pub hidden: Vec<String>,
 }
 
 impl RenderInput {
@@ -35,6 +38,7 @@ impl RenderInput {
             html,
             fetched: Vec::new(),
             script_base: None,
+            hidden: Vec::new(),
         }
     }
     pub fn estimated_bytes(&self) -> u64 {
@@ -211,8 +215,15 @@ pub fn fetch_module_graph(
     }
 }
 
-pub fn decode(resources: Vec<Fetched>) -> Assets {
-    let mut assets = Assets::default();
+pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>) -> Assets {
+    let mut assets = Assets {
+        hidden: hidden
+            .into_iter()
+            .take(MAX_HIDDEN)
+            .filter(|selector| selector.len() <= 256)
+            .collect(),
+        ..Assets::default()
+    };
     let mut decoded = 0;
     for item in resources.into_iter().take(MAX_RESOURCES) {
         match item.resource.kind {

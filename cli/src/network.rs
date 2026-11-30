@@ -297,6 +297,13 @@ impl Session {
         self.shield.as_ref()?.check(url, origin, kind)
     }
 
+    /// Element-hiding selectors for a page, from the shield's cosmetic rules.
+    pub fn hidden_selectors(&self, url: &Url, classes: &[String], ids: &[String]) -> Vec<String> {
+        self.shield
+            .as_ref()
+            .map_or_else(Vec::new, |shield| shield.hidden(url, classes, ids))
+    }
+
     pub fn clear_cookies(&self) -> Result<(), String> {
         let replacement = Connection::new(self.mode)?;
         let mut current = self.connection.write().map_err(|error| error.to_string())?;

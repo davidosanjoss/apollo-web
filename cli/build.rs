@@ -25,7 +25,7 @@ mod filters {
             set.add_filter_list(
                 text,
                 ParseOptions {
-                    rule_types: RuleTypes::NetworkOnly,
+                    rule_types: RuleTypes::All,
                     ..Default::default()
                 },
             );

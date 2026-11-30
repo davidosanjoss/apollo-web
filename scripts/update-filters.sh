@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Atualiza as listas de bloqueio embutidas em filters/.
-# Mantém só as regras de rede: o Apollo Web não executa JavaScript na Web
-# pública, então filtros cosméticos e scriptlets não teriam efeito.
+# Mantém as regras de rede e as de ocultação de elementos (##). Remove
+# scriptlets e filtros procedurais: o Apollo Web não executa JavaScript na
+# Web pública e o motor de CSS aceita só seletores simples.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
@@ -16,8 +17,8 @@ fetch() {
         # Cabeçalho com versão, licença e origem.
         grep -E '^! (Title|Version|Last modified|Homepage|Licence):' "$stage/$name.txt"
         echo "! Source: $url"
-        echo '! Apollo Web: somente regras de rede (comentários e filtros cosméticos removidos).'
-        grep -vE '^[[:space:]]*($|!|\[)|#[@?$%]?#' "$stage/$name.txt"
+        echo '! Apollo Web: regras de rede e de ocultação (comentários, scriptlets e filtros procedurais removidos).'
+        grep -vE '^[[:space:]]*($|!|\[)|#[@]?[?$%]#|##\+js\(|#@#\+js\(|:-abp-|:has-text\(' "$stage/$name.txt"
     } >"$root/filters/$3.txt"
 }
 
