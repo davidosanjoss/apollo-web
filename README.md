@@ -2,7 +2,7 @@
 
 Navegador experimental de código aberto com motor próprio em Rust. O protótipo abre HTML local no terminal e em uma janela Linux. O [GDD](GDD.md) descreve a arquitetura proposta e os marcos até o alfa.
 
-O candidato `0.1.0-alpha.1` tem um [roteiro de build e pacotes](docs/alfa-linux.md), uma [matriz de compatibilidade](docs/compatibilidade.md), [instruções de contribuição](CONTRIBUTING.md) e uma [política de segurança](SECURITY.md).
+O candidato empacotado `0.1.0-alpha.1` tem um [roteiro de build e pacotes](docs/alfa-linux.md), uma [matriz de compatibilidade](docs/compatibilidade.md), [instruções de contribuição](CONTRIBUTING.md) e uma [política de segurança](SECURITY.md).
 
 ## Primeira demonstração
 
@@ -28,7 +28,7 @@ cargo run --locked -p apollo-cli --features desktop -- window fixtures/pagina-es
 
 Redimensione a janela para recalcular as quebras de linha. Use a roda, as setas, Page Up, Page Down, Home ou End para rolar. Os links abrem arquivos HTML relativos dentro da pasta inicial. Use Voltar ou Backspace para retornar, F5 para recarregar e Esc para fechar.
 
-O motor calcula a cascata por especificidade, ordem de origem no documento e estilo em atributo. O subconjunto inicial aceita seletores de tag, classe e ID no mesmo elemento, listas de seletores e regras em `<style>`. As propriedades incluem `display`, `color`, `background-color`, `font-size`, `margin`, `padding` e `width`. Medidas são inteiros em px nos intervalos aceitos; cores são nomes básicos ou valores hexadecimais de três ou seis dígitos. Cor e tamanho do texto são herdados. O layout simplifica margens, fluxo de texto e caixas e usa uma única família de fonte. Folhas externas, regras condicionais e JavaScript ficam para marcos posteriores.
+O motor calcula a cascata por especificidade, ordem de origem no documento e estilo em atributo. O subconjunto inicial aceita seletores de tag, classe e ID, combinadores de filho direto e descendente, `:first-child`, listas de seletores e regras em `<style>`. As propriedades incluem `display`, `color`, `background-color`, `font-size`, `margin`, `padding` e `width`. Medidas são inteiros em px nos intervalos aceitos; cores são nomes básicos ou valores hexadecimais de três ou seis dígitos. Cor e tamanho do texto são herdados. O layout simplifica margens, fluxo de texto e caixas e usa uma única família de fonte. Folhas externas, regras condicionais e JavaScript ficam para marcos posteriores.
 
 A primeira medição do build release no Linux sob Xvfb, com a fixture e janela de 900 × 650, registrou cerca de 67 MiB de PSS e 121 MiB de RSS após o desenho. A captura usada no teste incluiu sondagem e esperas fixas, então essa execução serve para validar a janela e medir memória, sem estabelecer uma meta de tempo de inicialização.
 
@@ -104,6 +104,8 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-features
 ```
+
+A versão em desenvolvimento `0.1.0-alpha.2` inclui quatro pares de referência importados de uma [revisão fixa do Web Platform Tests](engine/tests/wpt/README.md). Cada par compara as listas de pintura com a mesma métrica de texto e largura de janela.
 
 Os testes unitários verificam atributos, entidades, Unicode, recuperação da árvore e limites de entrada. O teste da CLI roda a mesma página nos três modos e compara a saída textual esperada. Com o recurso `desktop`, a suíte também verifica geometria, cores rasterizadas em pixels selecionados e navegação entre as duas páginas locais. A suíte de rede usa servidores loopback e cobre redirecionamentos, limite de resposta, rejeição de certificado e recuperação de falha no transporte do IPC. Os testes de recursos cobrem separação e limpeza de cookies, cache por workspace, redução de cota entre instâncias e descarte e retomada de abas sob pressão.
 

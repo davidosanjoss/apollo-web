@@ -1,5 +1,9 @@
 use super::Color;
-use crate::{Node, html_space, is_block};
+use crate::{Node, is_block};
+
+mod selector;
+pub(super) use selector::Element;
+use selector::Selector;
 
 const MAX_RULES: usize = 256;
 
@@ -70,66 +74,6 @@ impl Property {
             Self::Width(value) => style.width = value,
         }
     }
-}
-
-struct Selector {
-    tag: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
-}
-
-impl Selector {
-    fn parse(mut source: &str) -> Option<Self> {
-        source = source.trim();
-        if source.len() > 128 {
-            return None;
-        }
-        let mut selector = Self {
-            tag: None,
-            id: None,
-            classes: Vec::new(),
-        };
-        if let Some(rest) = source.strip_prefix('*') {
-            source = rest;
-        } else if !source.starts_with(['.', '#']) {
-            let (name, rest) = identifier(source)?;
-            selector.tag = Some(name.to_ascii_lowercase());
-            source = rest;
-        }
-        while let Some(prefix) = source.as_bytes().first() {
-            let (name, rest) = identifier(source.get(1..)?)?;
-            match prefix {
-                b'.' => selector.classes.push(name.to_owned()),
-                b'#' if selector.id.is_none() => selector.id = Some(name.to_owned()),
-                _ => return None,
-            }
-            source = rest;
-        }
-        Some(selector)
-    }
-
-    fn specificity(&self) -> (bool, usize, bool) {
-        (self.id.is_some(), self.classes.len(), self.tag.is_some())
-    }
-
-    fn matches(&self, name: &str, attrs: &[(String, String)]) -> bool {
-        self.tag.as_deref().is_none_or(|tag| tag == name)
-            && self
-                .id
-                .as_deref()
-                .is_none_or(|id| attr(attrs, "id") == Some(id))
-            && self.classes.iter().all(|class| {
-                attr(attrs, "class")
-                    .is_some_and(|value| value.split(html_space).any(|part| part == class))
-            })
-    }
-}
-
-fn identifier(value: &str) -> Option<(&str, &str)> {
-    let end = value
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
-        .unwrap_or(value.len());
-    (end != 0).then(|| value.split_at(end))
 }
 
 pub(super) fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -211,7 +155,13 @@ impl Stylesheet {
         }
     }
 
-    pub(super) fn style(&self, name: &str, attrs: &[(String, String)], inherited: Style) -> Style {
+    pub(super) fn style(
+        &self,
+        element: Element<'_>,
+        ancestors: &[Element<'_>],
+        inherited: Style,
+    ) -> Style {
+        let Element { name, attrs, .. } = element;
         let mut style = Style {
             color: inherited.color,
             size: inherited.size,
@@ -235,7 +185,7 @@ impl Stylesheet {
             _ => {}
         }
         for rule in &self.rules {
-            if rule.selector.matches(name, attrs) {
+            if rule.selector.matches(element, ancestors) {
                 for property in rule.declarations.iter().flatten() {
                     property.apply(&mut style);
                 }

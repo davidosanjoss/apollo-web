@@ -66,6 +66,8 @@ A etapa 4 entrega os workspaces Pessoal e Trabalho, abas e recuperação por hib
 
 A etapa 5 prepara `0.1.0-alpha.1` para Linux x86_64, com binário, pacote de fontes recompilável sem rede, checksums e documentação de segurança e compatibilidade. O candidato mantém a navegação em loopback. Consulte o [roteiro do alfa](docs/alfa-linux.md).
 
+A etapa 6 começa na versão de desenvolvimento `0.1.0-alpha.2`, com combinadores de filho e descendente, `:first-child` e quatro pares de referência do WPT. As próximas entregas dependem da priorização de páginas e recursos do alfa. [Proveniência e método dos testes](engine/tests/wpt/README.md)
+
 ## Estratégia de testes
 
 - **Unitários.** Rodar em cada mudança para tokenização, árvore, cascata, layout, regras de origem, contabilização de cache e decisões de hibernação.

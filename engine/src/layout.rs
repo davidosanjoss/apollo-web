@@ -3,7 +3,7 @@
 mod css;
 
 use crate::{Node, html_space};
-use css::{Display, Style, Stylesheet};
+use css::{Display, Element, Style, Stylesheet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -116,6 +116,7 @@ pub fn layout(nodes: &[Node], width: i32, measure: impl FnMut(&str, u16) -> i32)
         sheet: &sheet,
         measure,
         y: 0,
+        ancestors: Vec::new(),
     };
     let mut line = Line::new(0, width.max(1));
     state.nodes(nodes, Style::default(), None, &mut line);
@@ -144,20 +145,28 @@ impl Line {
     }
 }
 
-struct Layout<'a, F> {
+struct Layout<'a, 'nodes, F> {
     page: Page,
     sheet: &'a Stylesheet,
     measure: F,
     y: i32,
+    ancestors: Vec<Element<'nodes>>,
 }
 
-impl<F: FnMut(&str, u16) -> i32> Layout<'_, F> {
+impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
     fn finish_line(&mut self, line: &mut Line) {
         self.y += line.height;
         *line = Line::new(line.left, line.right);
     }
 
-    fn nodes(&mut self, nodes: &[Node], inherited: Style, link: Option<usize>, line: &mut Line) {
+    fn nodes(
+        &mut self,
+        nodes: &'nodes [Node],
+        inherited: Style,
+        link: Option<usize>,
+        line: &mut Line,
+    ) {
+        let mut first_child = true;
         for node in nodes {
             match node {
                 Node::Text(text) => self.text(text, inherited, link, line),
@@ -166,13 +175,19 @@ impl<F: FnMut(&str, u16) -> i32> Layout<'_, F> {
                     attrs,
                     children,
                 } => {
+                    let element = Element {
+                        name,
+                        attrs,
+                        first_child,
+                    };
+                    first_child = false;
                     if matches!(
                         name.as_str(),
                         "head" | "style" | "script" | "template" | "title"
                     ) {
                         continue;
                     }
-                    let style = self.sheet.style(name, attrs, inherited);
+                    let style = self.sheet.style(element, &self.ancestors, inherited);
                     if style.display == Display::None {
                         continue;
                     }
@@ -192,17 +207,19 @@ impl<F: FnMut(&str, u16) -> i32> Layout<'_, F> {
                         link
                     };
 
+                    self.ancestors.push(element);
                     if style.display == Display::Block {
                         self.block(children, style, link, line);
                     } else {
                         self.nodes(children, style, link, line);
                     }
+                    self.ancestors.pop();
                 }
             }
         }
     }
 
-    fn block(&mut self, nodes: &[Node], style: Style, link: Option<usize>, line: &mut Line) {
+    fn block(&mut self, nodes: &'nodes [Node], style: Style, link: Option<usize>, line: &mut Line) {
         self.finish_line(line);
         self.y += style.margin;
         let x = (line.left + style.margin).min(line.right - 1);
@@ -336,6 +353,37 @@ mod tests {
                 ("herdado", Color(255, 0, 0), 22),
                 ("direto", Color(17, 34, 51), 22),
             ]
+        );
+    }
+
+    #[test]
+    fn descendant_can_match_a_farther_ancestor_and_first_child_counts_hidden_siblings() {
+        let page = page(
+            "<style>
+                .outer > .middle .target { color: green; }
+                .outer .target:first-child { color: red; }
+                .outer #target#target { color: blue; }
+             </style>
+             <section class=outer>
+               <div class=middle><div><div class=middle>
+                 <span style='display: none'>oculto</span>
+                 <span class=target>verde</span>
+                 <span class=target id=target>azul</span>
+               </div></div></div>
+             </section>",
+            400,
+        );
+        let text: Vec<_> = page
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Paint::Text { value, color, .. } => Some((value.as_str(), *color)),
+                Paint::Fill(..) => None,
+            })
+            .collect();
+        assert_eq!(
+            text,
+            [("verde", Color(0, 128, 0)), ("azul", Color(0, 0, 255)),]
         );
     }
 

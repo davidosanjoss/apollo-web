@@ -13,4 +13,8 @@ Versão `0.1.0-alpha.1` · Linux x86_64 · Páginas estáticas em ambiente local
 
 Folhas de estilo externas, especificação completa de HTML e CSS, JavaScript, APIs de armazenamento da Web, mídia, extensões, sincronização e páginas na Internet ficam fora deste alfa. Utilize as [páginas de exemplo](../fixtures/) para experimentar as funções implementadas.
 
-O alfa inclui testes próprios de geometria, pintura, rede e recursos. Rodar um subconjunto versionado do Web Platform Tests fica para o marco de ampliação da compatibilidade.
+O alfa empacotado inclui testes próprios de geometria, pintura, rede e recursos.
+
+## Versão em desenvolvimento
+
+Em `0.1.0-alpha.2`, o motor aceita seletores descendentes, o combinador de filho direto `>` e `:first-child`. A suíte compara a pintura de quatro pares importados do Web Platform Tests. [Proveniência e método](../engine/tests/wpt/README.md)
