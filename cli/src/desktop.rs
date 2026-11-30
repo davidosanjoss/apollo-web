@@ -7,7 +7,7 @@ use crate::{
     subresources::{self, RenderInput},
     worker::{LiveRenderer, Renderer, Update},
 };
-use address::AddressBar;
+use address::{AddressBar, Navigation};
 use apollo_engine::{
     Node,
     layout::{Color, Focus, Page, Paint, assets::Assets, forms::ControlKind, layout_with_assets},
@@ -30,7 +30,7 @@ use std::{
 };
 use workspaces::{Tab, Workspaces};
 
-const BAR_HEIGHT: i32 = 34;
+const BAR_HEIGHT: i32 = 58;
 const WINDOW_TITLE: &str = "Apollo Rust";
 
 pub fn run(path: &Path) -> Result<(), String> {
@@ -64,11 +64,14 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         path: font_path()?,
         loaded: HashMap::new(),
     };
-    let window = video
+    let mut window = video
         .window(WINDOW_TITLE, 900, 650)
         .position_centered()
         .resizable()
         .build()
+        .map_err(|error| error.to_string())?;
+    window
+        .set_minimum_size(400, 200)
         .map_err(|error| error.to_string())?;
     let mut canvas = window
         .into_canvas()
@@ -132,7 +135,7 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                     viewport as u32,
                 )?;
             }
-            address.draw(&mut canvas, &mut fonts, width)?;
+            address.draw(&mut canvas, &mut fonts, &tabs[active].browser, width)?;
             canvas.present();
             redraw = false;
         }
@@ -157,6 +160,22 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         if address.handle(&event, &mut tabs[active].browser, &video, width as i32) {
             if let Some(workspaces) = &mut workspaces {
                 workspaces.close_library(&tabs[active]);
+            }
+            redraw = true;
+            continue;
+        }
+        if let Some(navigation) = Navigation::from_event(&event) {
+            let tab = &mut tabs[active];
+            if let Some(workspaces) = &mut workspaces {
+                workspaces.close_library(tab);
+            }
+            let changed = match navigation {
+                Navigation::Back => tab.browser.back_at(width as i32),
+                Navigation::Forward => tab.browser.forward_at(width as i32),
+                Navigation::Reload => tab.browser.reload_at(width as i32),
+            };
+            if changed {
+                tab.page = tab.browser.page(&mut fonts, width as i32)?;
             }
             redraw = true;
             continue;
@@ -222,15 +241,6 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 ..
             } => browser.scroll = max_scroll,
             Event::KeyDown {
-                keycode: Some(Keycode::RIGHT),
-                keymod,
-                ..
-            } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => {
-                if browser.forward_at(width as i32) {
-                    *page = browser.page(&mut fonts, width as i32)?;
-                }
-            }
-            Event::KeyDown {
                 keycode: Some(Keycode::TAB),
                 keymod,
                 ..
@@ -248,28 +258,6 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 if let Some(focus) = browser.focus
                     && address.activate(browser, page, focus, &video, width as i32)
                 {
-                    *page = browser.page(&mut fonts, width as i32)?;
-                }
-            }
-            Event::KeyDown {
-                keycode: Some(Keycode::F5),
-                ..
-            } => {
-                if browser.reload_at(width as i32) {
-                    *page = browser.page(&mut fonts, width as i32)?;
-                }
-            }
-            Event::KeyDown {
-                keycode: Some(Keycode::BACKSPACE),
-                ..
-            }
-            | Event::MouseButtonUp {
-                mouse_btn: MouseButton::Left,
-                x: 0..=73,
-                y: 0..=33,
-                ..
-            } => {
-                if browser.back_at(width as i32) {
                     *page = browser.page(&mut fonts, width as i32)?;
                 }
             }
@@ -966,24 +954,6 @@ fn draw(
 
     canvas.set_draw_color(SdlColor::RGB(235, 240, 246));
     canvas.fill_rect(Rect::new(0, 0, width, BAR_HEIGHT as u32))?;
-    let has_history = browser.remote.as_ref().map_or_else(
-        || !browser.history.is_empty(),
-        |remote| !remote.history.is_empty(),
-    );
-    let back = if !has_history {
-        Color(99, 105, 114)
-    } else {
-        Color(26, 81, 167)
-    };
-    text(canvas, fonts.get(14)?, "Voltar", back, 12, 8)?;
-    let label = match &browser.remote {
-        Some(remote) if remote.job.is_some() => format!("Carregando · {}", remote.url),
-        _ if let Some(message) = &browser.message => message.clone(),
-        Some(remote) => remote.url.to_string(),
-        None => browser.path.display().to_string(),
-    };
-    let label: String = label.chars().take(256).collect();
-    text(canvas, fonts.get(14)?, &label, Color(28, 33, 39), 84, 8)?;
     Ok(())
 }
 

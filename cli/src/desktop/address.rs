@@ -1,4 +1,5 @@
-use super::{BAR_HEIGHT, Browser, Fonts, text};
+use super::{Browser, Fonts, text};
+use crate::network::Mode;
 use apollo_engine::layout::{
     Color, Focus, Page,
     forms::{ControlKind, MAX_FORM_TEXT},
@@ -7,6 +8,7 @@ use sdl2::{
     VideoSubsystem,
     event::Event,
     keyboard::{Keycode, Mod},
+    mouse::MouseButton,
     pixels::Color as SdlColor,
     rect::Rect,
     render::Canvas,
@@ -14,6 +16,55 @@ use sdl2::{
 };
 
 const MAX_BYTES: usize = 8192;
+const BUTTONS: [(i32, u32, &str); 3] = [
+    (8, 62, "Voltar"),
+    (76, 75, "Avançar"),
+    (157, 91, "Recarregar"),
+];
+const FIELD_X: i32 = 256;
+
+#[derive(Clone, Copy)]
+pub(super) enum Navigation {
+    Back,
+    Forward,
+    Reload,
+}
+
+impl Navigation {
+    pub(super) fn from_event(event: &Event) -> Option<Self> {
+        match *event {
+            Event::MouseButtonUp {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } if (6..34).contains(&y) => {
+                let index = BUTTONS
+                    .iter()
+                    .position(|&(left, width, _)| (left..left + width as i32).contains(&x))?;
+                Some([Self::Back, Self::Forward, Self::Reload][index])
+            }
+            Event::KeyDown {
+                keycode: Some(Keycode::BACKSPACE),
+                ..
+            } => Some(Self::Back),
+            Event::KeyDown {
+                keycode: Some(Keycode::F5),
+                ..
+            } => Some(Self::Reload),
+            Event::KeyDown {
+                keycode: Some(key),
+                keymod,
+                ..
+            } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => match key {
+                Keycode::LEFT => Some(Self::Back),
+                Keycode::RIGHT => Some(Self::Forward),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct AddressBar {
@@ -35,10 +86,12 @@ impl AddressBar {
         video: &VideoSubsystem,
         width: i32,
     ) -> bool {
-        if matches!(event, Event::KeyDown { keycode: Some(Keycode::L), keymod, .. }
-            if control(*keymod))
-            && let Some(remote) = &browser.remote
-        {
+        let focus_address = matches!(event, Event::KeyDown {
+            keycode: Some(Keycode::L), keymod, ..
+        } if control(*keymod))
+            || matches!(*event, Event::MouseButtonUp { mouse_btn: MouseButton::Left, x, y, .. }
+                if (FIELD_X..width - 8).contains(&x) && (6..34).contains(&y));
+        if focus_address && let Some(remote) = &browser.remote {
             let url = remote.url.to_string();
             self.edit = Some(Edit {
                 value: url,
@@ -66,7 +119,14 @@ impl AddressBar {
                         browser.form_values.insert(field, value);
                         Ok(())
                     } else {
-                        browser.visit(edit.value.trim(), width)
+                        let mode = browser
+                            .remote
+                            .as_ref()
+                            .expect("address editor")
+                            .session
+                            .mode();
+                        destination(mode, &edit.value)
+                            .and_then(|address| browser.visit(&address, width))
                     };
                     match result {
                         Ok(()) => self.close(video),
@@ -90,7 +150,10 @@ impl AddressBar {
                 }
                 _ => {}
             },
-            Event::MouseButtonUp { .. } => self.close(video),
+            Event::MouseButtonUp { .. } => {
+                self.close(video);
+                return false;
+            }
             _ => return false,
         }
         true
@@ -146,35 +209,122 @@ impl AddressBar {
         &self,
         canvas: &mut Canvas<Window>,
         fonts: &mut Fonts<'_>,
+        browser: &Browser,
         width: u32,
     ) -> Result<(), String> {
-        let Some(edit) = &self.edit else {
-            return Ok(());
-        };
-        canvas.set_draw_color(if edit.replace {
-            SdlColor::RGB(206, 224, 250)
-        } else {
-            SdlColor::RGB(255, 255, 255)
-        });
-        canvas.fill_rect(Rect::new(
-            77,
-            3,
-            width.saturating_sub(80),
-            (BAR_HEIGHT - 6) as u32,
-        ))?;
-        let (label, color) = if let Some(error) = &edit.error {
-            (error.as_str(), Color(152, 33, 39))
-        } else {
-            (edit.value.as_str(), Color(28, 33, 39))
-        };
-        let start = label
-            .char_indices()
-            .rev()
-            .nth(100)
-            .map_or(0, |(index, ch)| index + ch.len_utf8());
-        if !label.is_empty() {
-            text(canvas, fonts.get(14)?, &label[start..], color, 84, 8)?;
+        let font = fonts.get(14)?;
+        let ink = Color(28, 33, 39);
+        let muted = Color(93, 104, 120);
+        let accent = Color(30, 77, 144);
+        let (back, forward) = browser.remote.as_ref().map_or_else(
+            || (!browser.history.is_empty(), !browser.future.is_empty()),
+            |remote| (!remote.history.is_empty(), !remote.future.is_empty()),
+        );
+        for ((x, button_width, name), available) in BUTTONS.into_iter().zip([back, forward, true]) {
+            let enabled = available && !browser.pending();
+            let rect = Rect::new(x, 6, button_width, 28);
+            canvas.set_draw_color(if enabled {
+                SdlColor::RGB(221, 232, 246)
+            } else {
+                SdlColor::RGB(232, 237, 243)
+            });
+            canvas.fill_rect(rect)?;
+            canvas.set_clip_rect(rect);
+            text(
+                canvas,
+                font,
+                name,
+                if enabled { accent } else { muted },
+                x + 8,
+                12,
+            )?;
+            canvas.set_clip_rect(None);
         }
+        if width > FIELD_X as u32 + 16 {
+            let field = Rect::new(FIELD_X, 6, width - FIELD_X as u32 - 8, 28);
+            canvas.set_draw_color(if self.edit.as_ref().is_some_and(|edit| edit.replace) {
+                SdlColor::RGB(211, 228, 250)
+            } else {
+                SdlColor::RGB(255, 255, 255)
+            });
+            canvas.fill_rect(field)?;
+            canvas.set_draw_color(SdlColor::RGB(186, 201, 220));
+            canvas.draw_rect(field)?;
+            let value = match (&self.edit, &browser.remote) {
+                (Some(edit), _) => std::borrow::Cow::Borrowed(edit.value.as_str()),
+                (None, Some(remote)) => std::borrow::Cow::Borrowed(remote.url.as_str()),
+                (None, None) => browser.path.to_string_lossy(),
+            };
+            let typing = self.edit.as_ref().is_some_and(|edit| !edit.replace);
+            let available = field.width() - 16;
+            let shown: String = if typing {
+                let mut start = value.len();
+                for (index, _) in value.char_indices().rev().take(256) {
+                    if font
+                        .size_of(&value[index..])
+                        .map_err(|error| error.to_string())?
+                        .0
+                        >= available
+                    {
+                        break;
+                    }
+                    start = index;
+                }
+                value[start..].into()
+            } else {
+                value.chars().take(256).collect()
+            };
+            canvas.set_clip_rect(Rect::new(FIELD_X + 8, 7, available, 26));
+            if !shown.is_empty() {
+                text(canvas, font, &shown, ink, FIELD_X + 8, 12)?;
+            }
+            if typing {
+                let offset = if shown.is_empty() {
+                    0
+                } else {
+                    font.size_of(&shown).map_err(|error| error.to_string())?.0
+                };
+                canvas.set_draw_color(SdlColor::RGB(28, 33, 39));
+                canvas.fill_rect(Rect::new(FIELD_X + 8 + offset as i32, 11, 1, 18))?;
+            }
+            canvas.set_clip_rect(None);
+        }
+        let hint = if browser
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.session.mode() == Mode::Public)
+        {
+            "Pesquisar com Bing ou digitar endereço"
+        } else if browser.remote.is_some() {
+            "Digite um endereço local"
+        } else {
+            "Arquivo local"
+        };
+        let error = self
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.error.as_deref())
+            .or(browser.message.as_deref());
+        let status = if let Some(error) = error {
+            error
+        } else if browser.pending() {
+            "Carregando…"
+        } else {
+            hint
+        };
+        let status: String = status.chars().take(256).collect();
+        text(
+            canvas,
+            font,
+            &status,
+            if error.is_some() {
+                Color(152, 33, 39)
+            } else {
+                muted
+            },
+            8,
+            39,
+        )?;
         Ok(())
     }
 }
@@ -195,6 +345,33 @@ impl Edit {
     }
 }
 
+fn destination(mode: Mode, input: &str) -> Result<String, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Digite um endereço ou termo de busca.".into());
+    }
+    if mode != Mode::Public || input.contains("://") {
+        return Ok(input.into());
+    }
+    let authority = input.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.split(':').next().unwrap_or_default();
+    if !input.contains(char::is_whitespace) && host.contains('.') {
+        return Ok(format!("https://{input}"));
+    }
+    if authority.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+    }) {
+        return Ok(input.into());
+    }
+    let mut target =
+        reqwest::Url::parse("https://www.bing.com/search").expect("static search endpoint");
+    target.query_pairs_mut().append_pair("q", input);
+    Ok(target.into())
+}
+
 fn control(modifiers: Mod) -> bool {
     modifiers.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
 }
@@ -202,6 +379,34 @@ fn control(modifiers: Mod) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_public_mode_turns_search_terms_into_encoded_requests() {
+        let input = "aprender Rust + SDL & ação";
+        let target = destination(Mode::Public, input).unwrap();
+        let url = Mode::Public.parse(&target).unwrap();
+        assert_eq!(url.host_str(), Some("www.bing.com"));
+        assert_eq!(url.path(), "/search");
+        assert_eq!(
+            url.query_pairs().collect::<Vec<_>>(),
+            [("q".into(), input.into())]
+        );
+        assert_eq!(destination(Mode::Loopback, input).unwrap(), input);
+        assert_eq!(
+            destination(Mode::Public, "example.com:443/path").unwrap(),
+            "https://example.com:443/path"
+        );
+        for input in [
+            "http://example.com/",
+            "file:///tmp/test.html",
+            "javascript:alert(1)",
+        ] {
+            let target = destination(Mode::Public, input).unwrap();
+            assert_eq!(target, input);
+            assert!(Mode::Public.parse(&target).is_err());
+        }
+        assert!(destination(Mode::Public, "   ").is_err());
+    }
 
     #[test]
     fn typing_replaces_selected_address_and_keeps_utf8_inside_the_limit() {

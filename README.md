@@ -82,6 +82,12 @@ cargo run --locked -p apollo-cli --features desktop -- window-web https://exampl
 
 O diagnóstico da sandbox precisa passar antes de abrir a janela pública e verifica também a decodificação PNG no processo isolado. O modo usa HTTPS na porta 443, sem proxy, e recusa nomes locais ou endereços privados e especiais retornados pelo DNS. Links acionados pelo usuário podem abrir outro domínio HTTPS. Recursos, formulários e redirecionamentos mantêm a origem. Os caches do modo público usam um diretório separado dos caches de loopback. [Política de segurança](SECURITY.md)
 
+## Barra de navegação
+
+Use **Voltar**, **Avançar** e **Recarregar** na barra do topo. Os atalhos são `Alt+←`, `Alt+→` e `F5`. Nos modos em rede, clique no campo de endereço ou use `Ctrl+L`. Pressione `Enter` para abrir e `Esc` para cancelar.
+
+No modo `window-web`, digite um domínio como `example.com` para abrir por HTTPS ou escreva palavras-chave para pesquisar no Bing. A consulta é enviada ao provedor somente ao confirmar com `Enter`. Nos modos `window-url` e `window-js`, o campo aceita endereços de loopback.
+
 ## JavaScript local com QuickJS-NG
 
 O modo experimental `window-js` executa JavaScript inline em páginas de loopback. Com o servidor de exemplo em execução, abra o contador e clique no botão ou use `Tab` seguido de `Enter`.
