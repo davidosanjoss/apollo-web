@@ -11,7 +11,7 @@ use assets::{Assets, Bitmap};
 use assets::{MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES};
 
 use crate::{Node, html_space};
-use css::{Display, Element, Style, Stylesheet};
+use css::{Align, Display, Element, Style, Stylesheet};
 
 pub const MAX_SCRIPT_TIMER_DELAY_MS: u32 = 60_000;
 
@@ -51,6 +51,8 @@ pub enum Paint {
         link: Option<usize>,
         #[cfg_attr(feature = "serde", serde(default))]
         underline: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        bold: bool,
     },
 }
 
@@ -249,15 +251,17 @@ fn focus_target(command: &Paint) -> Option<(Focus, Rect)> {
     }
 }
 
-pub fn layout(nodes: &[Node], width: i32, measure: impl FnMut(&str, u16) -> i32) -> Page {
-    layout_with_assets(nodes, Assets::default(), width, measure)
+pub fn layout(nodes: &[Node], width: i32, mut measure: impl FnMut(&str, u16) -> i32) -> Page {
+    layout_with_assets(nodes, Assets::default(), width, move |word, size, _| {
+        measure(word, size)
+    })
 }
 
 pub fn layout_with_assets(
     nodes: &[Node],
     assets: Assets,
     width: i32,
-    measure: impl FnMut(&str, u16) -> i32,
+    measure: impl FnMut(&str, u16, bool) -> i32,
 ) -> Page {
     let sheet =
         Stylesheet::from_document(nodes, &assets.styles, &assets.hidden, width.clamp(1, 8192));
@@ -302,6 +306,9 @@ struct Line {
     x: i32,
     height: i32,
     pending_space: bool,
+    /// First paint command placed on this line, for `text-align`.
+    first: Option<usize>,
+    align: Align,
 }
 
 impl Line {
@@ -312,7 +319,14 @@ impl Line {
             x: left,
             height: 0,
             pending_space: false,
+            first: None,
+            align: Align::Left,
         }
+    }
+
+    fn place(&mut self, next_command: usize, align: Align) {
+        self.first.get_or_insert(next_command);
+        self.align = align;
     }
 }
 
@@ -327,8 +341,26 @@ struct Layout<'a, 'nodes, F> {
     ancestors: Vec<Element<'nodes>>,
 }
 
-impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
+impl<'nodes, F: FnMut(&str, u16, bool) -> i32> Layout<'_, 'nodes, F> {
     fn finish_line(&mut self, line: &mut Line) {
+        if let Some(first) = line.first
+            && line.align != Align::Left
+        {
+            let free = (line.right - line.x).max(0);
+            let shift = if line.align == Align::Center {
+                free / 2
+            } else {
+                free
+            };
+            for command in &mut self.page.commands[first..] {
+                if let Paint::Text { bounds, .. }
+                | Paint::Image { bounds, .. }
+                | Paint::Control { bounds, .. } = command
+                {
+                    bounds.x += shift;
+                }
+            }
+        }
         self.advance(line.height);
         *line = Line::new(line.left, line.right);
     }
@@ -377,7 +409,10 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
                         continue;
                     }
                     if name == "br" {
-                        line.height = line.height.max(line_height(style.size));
+                        let height = style
+                            .line_height
+                            .map_or(line_height(style.size), |value| value.resolve(style.size));
+                        line.height = line.height.max(height);
                         self.finish_line(line);
                         continue;
                     }
@@ -478,7 +513,9 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
     fn block(&mut self, nodes: &'nodes [Node], style: Style, link: Option<usize>, line: &mut Line) {
         self.finish_line(line);
         let [top, right, bottom, left] = style.margin;
-        let [pad_top, pad_right, pad_bottom, pad_left] = style.padding;
+        // Borders take space like padding and are painted over its edges.
+        let [pad_top, pad_right, pad_bottom, pad_left] =
+            std::array::from_fn(|side| style.padding[side] + style.border[side]);
         self.advance(top.unwrap_or(0));
         let containing = (line.right - line.left).max(0);
         let space = (containing - left.unwrap_or(0) - right.unwrap_or(0)).max(0);
@@ -537,7 +574,52 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
         if let Some((index, color)) = fill {
             self.page.commands[index] = Paint::Fill(bounds, color);
         }
+        self.borders(bounds, style);
         self.advance(bottom.unwrap_or(0));
+    }
+
+    fn borders(&mut self, bounds: Rect, style: Style) {
+        let [top, right, bottom, left] = style
+            .border
+            .map(|width| width.min(bounds.height.min(bounds.width)));
+        let sides = [
+            (
+                Rect {
+                    height: top,
+                    ..bounds
+                },
+                0,
+            ),
+            (
+                Rect {
+                    x: bounds.x + bounds.width - right,
+                    width: right,
+                    ..bounds
+                },
+                1,
+            ),
+            (
+                Rect {
+                    y: bounds.y + bounds.height - bottom,
+                    height: bottom,
+                    ..bounds
+                },
+                2,
+            ),
+            (
+                Rect {
+                    width: left,
+                    ..bounds
+                },
+                3,
+            ),
+        ];
+        for (rect, side) in sides {
+            if rect.width > 0 && rect.height > 0 {
+                let color = style.border_color[side].unwrap_or(style.color);
+                self.page.commands.push(Paint::Fill(rect, color));
+            }
+        }
     }
 
     fn flex(&mut self, nodes: &'nodes [Node], style: Style, link: Option<usize>, line: &mut Line) {
@@ -564,9 +646,16 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
                     }
                     (item_style, element.first_child)
                 }
+                // Anonymous text items keep the inherited font, so they are
+                // measured with the same weight they are painted with.
                 Node::Text(_) => (
                     Style {
                         size: style.size,
+                        color: style.color,
+                        bold: style.bold,
+                        underline: style.underline,
+                        align: style.align,
+                        line_height: style.line_height,
                         ..Style::default()
                     },
                     first_child,
@@ -665,7 +754,7 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
                     if sample.is_empty() {
                         0
                     } else {
-                        (self.measure)(&sample, style.size).clamp(0, 8192)
+                        (self.measure)(&sample, style.size, style.bold).clamp(0, 8192)
                     }
                 })
                 .max()
@@ -697,6 +786,7 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
         };
         let index = self.page.controls.len();
         self.page.controls.push(control);
+        line.first.get_or_insert(self.page.commands.len());
         self.page.commands.push(Paint::Control {
             bounds,
             control: index,
@@ -723,6 +813,7 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
         if style.display == Display::Block || line.x > line.left && width > line.right - line.x {
             self.finish_line(line);
         }
+        line.place(self.page.commands.len(), style.align);
         self.page.commands.push(Paint::Image {
             bounds: Rect {
                 x: line.x,
@@ -768,9 +859,9 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
         } else {
             word
         };
-        let width = (self.measure)(word, style.size).clamp(0, i32::MAX / 4);
+        let width = (self.measure)(word, style.size, style.bold).clamp(0, i32::MAX / 4);
         let mut gap = if line.pending_space && line.x > line.left {
-            (self.measure)(" ", style.size).clamp(0, i32::MAX / 4)
+            (self.measure)(" ", style.size, style.bold).clamp(0, i32::MAX / 4)
         } else {
             0
         };
@@ -779,15 +870,22 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
             gap = 0;
         }
         let height = line_height(style.size);
+        // With a custom line-height, the glyph box is centered in the line box.
+        let (leading, line_box) = style.line_height.map_or((0, height), |value| {
+            let line_box = value.resolve(style.size);
+            ((line_box - height) / 2, line_box)
+        });
         let bounds = Rect {
             x: line.x + gap,
-            y: self.y,
+            // A tight line-height moves glyphs up; the page never starts above 0.
+            y: (self.y + leading).max(0),
             width,
             height,
         };
         line.x = (bounds.x + width).min(line.right);
-        line.height = line.height.max(height);
+        line.height = line.height.max(line_box);
         line.pending_space = false;
+        line.place(self.page.commands.len(), style.align);
         self.page.commands.push(Paint::Text {
             bounds,
             value: word.to_owned(),
@@ -795,6 +893,7 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
             color: style.color,
             link,
             underline: style.underline.unwrap_or(link.is_some()),
+            bold: style.bold,
         });
     }
 }
@@ -813,6 +912,78 @@ mod tests {
         })
     }
 
+    fn texts(page: &Page) -> Vec<(&str, Rect, bool)> {
+        page.commands
+            .iter()
+            .filter_map(|command| match command {
+                Paint::Text {
+                    value,
+                    bounds,
+                    bold,
+                    ..
+                } => Some((value.as_str(), *bounds, *bold)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn aligns_lines_and_marks_bold_text() {
+        let page = page(
+            "<p style='text-align:center;margin:0'>ab</p>
+             <p style='text-align:right;margin:0'>cd <b>ef</b></p>
+             <h3 style='font-weight:400'>gh</h3>",
+            100,
+        );
+        let texts = texts(&page);
+        // 10 px words in a 100 px line: centered at 45, right-aligned ends at 100.
+        assert_eq!(texts[0].1.x, 45);
+        assert_eq!(texts[2].1.x + texts[2].1.width, 100);
+        assert!(texts[2].2 && !texts[1].2);
+        assert!(!texts[3].2, "font-weight 400 overrides the h3 default");
+    }
+
+    #[test]
+    fn line_height_sets_the_line_box_and_centers_the_glyphs() {
+        let page = page(
+            "<p style='line-height:40px;margin:0;font-size:16px'>a<br>b</p>",
+            100,
+        );
+        let texts = texts(&page);
+        assert_eq!(texts[1].1.y - texts[0].1.y, 40);
+        assert_eq!(texts[0].1.y, (40 - 24) / 2);
+        assert_eq!(page.height, 80);
+        // line-height: 1 gives 16 px lines, so glyphs start 4 px above each box.
+        let tight = super::tests::page("<p style='line-height:1;margin:0'>a<br>b</p>", 100);
+        assert!(
+            tight.validate(),
+            "a tight first line must not leave the page"
+        );
+        let tight_texts = super::tests::texts(&tight);
+        assert_eq!((tight_texts[0].1.y, tight_texts[1].1.y), (0, 12));
+    }
+
+    #[test]
+    fn borders_take_space_and_paint_each_side() {
+        let page = page(
+            "<div style='border:2px solid #f00;border-left:none;padding:1px;width:20px'>a</div>",
+            100,
+        );
+        let red: Vec<Rect> = page
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Paint::Fill(bounds, Color(255, 0, 0)) => Some(*bounds),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(red.len(), 3, "{red:?}");
+        let text = texts(&page)[0].1;
+        assert_eq!((text.x, text.y), (1, 3));
+        // 20 px content + 1 px padding on each side, then the 2 px right border.
+        assert!(red.iter().any(|side| side.x == 22 && side.width == 2));
+    }
+
     #[test]
     fn external_styles_preserve_document_order_and_missing_images_show_alt_text() {
         let nodes = crate::parse("<style>p{color:red}</style><link rel=stylesheet href=style.css><p>texto</p><img src=pixel.png><img src=absent.png alt=ausente>").unwrap();
@@ -826,7 +997,7 @@ mod tests {
             rgba: vec![0, 0, 255, 255],
         });
         assets.image_keys.insert("pixel.png".into(), 0);
-        let page = layout_with_assets(&nodes, assets, 300, |word, _| word.len() as i32 * 5);
+        let page = layout_with_assets(&nodes, assets, 300, |word, _, _| word.len() as i32 * 5);
         assert!(matches!(
             page.commands[0],
             Paint::Text {
@@ -1025,6 +1196,7 @@ mod tests {
                     color: Color(28, 33, 39),
                     link: None,
                     underline: false,
+                    bold: false,
                 },
             ]
         );
@@ -1077,6 +1249,7 @@ mod tests {
                     color: Color(26, 81, 167),
                     link: Some(0),
                     underline: true,
+                    bold: false,
                 },
                 Paint::Text {
                     bounds: Rect {
@@ -1090,6 +1263,7 @@ mod tests {
                     color: Color(26, 81, 167),
                     link: Some(0),
                     underline: true,
+                    bold: false,
                 },
             ]
         );

@@ -944,8 +944,8 @@ fn layout_with_fonts(
     width: i32,
 ) -> Result<Page, String> {
     let mut error = None;
-    let page = layout_with_assets(nodes, assets, width, |word, size| {
-        match fonts.get(size).and_then(|font| {
+    let page = layout_with_assets(nodes, assets, width, |word, size, bold| {
+        match fonts.styled(size, bold).and_then(|font| {
             font.size_of(word)
                 .map(|(width, _)| width as i32)
                 .map_err(|error| error.to_string())
@@ -976,14 +976,26 @@ fn document(path: &Path) -> Result<Vec<Node>, String> {
 struct Fonts<'a> {
     context: &'a Sdl2TtfContext,
     path: PathBuf,
-    loaded: HashMap<u16, Font<'a, 'static>>,
+    loaded: HashMap<(u16, bool), Font<'a, 'static>>,
 }
 
 impl<'a> Fonts<'a> {
     fn get(&mut self, size: u16) -> Result<&Font<'a, 'static>, String> {
-        Ok(match self.loaded.entry(size) {
+        self.styled(size, false)
+    }
+
+    /// Bold text uses SDL_ttf's synthetic emboldening of the same font file,
+    /// so the sandbox still needs only one font mounted.
+    fn styled(&mut self, size: u16, bold: bool) -> Result<&Font<'a, 'static>, String> {
+        Ok(match self.loaded.entry((size, bold)) {
             Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) => slot.insert(self.context.load_font(&self.path, size)?),
+            Entry::Vacant(slot) => {
+                let mut font = self.context.load_font(&self.path, size)?;
+                if bold {
+                    font.set_style(sdl2::ttf::FontStyle::BOLD);
+                }
+                slot.insert(font)
+            }
         })
     }
 }
@@ -1103,9 +1115,17 @@ fn paint(
                 size,
                 color,
                 underline,
+                bold,
                 ..
             } => {
-                let height = text(canvas, fonts.get(*size)?, value, *color, bounds.x, y)?;
+                let height = text(
+                    canvas,
+                    fonts.styled(*size, *bold)?,
+                    value,
+                    *color,
+                    bounds.x,
+                    y,
+                )?;
                 if *underline {
                     canvas.set_draw_color(sdl_color(*color));
                     canvas.draw_line(

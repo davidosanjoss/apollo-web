@@ -8,7 +8,7 @@ use selector::{Key, Selector};
 
 /// Selectors kept after parsing; large news portals ship a few thousand.
 const MAX_RULES: usize = 8192;
-const PROPERTY_COUNT: usize = 24;
+const PROPERTY_COUNT: usize = 35;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -48,6 +48,32 @@ impl Side {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// `line-height`: a multiple of the font size, in hundredths, or pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LineHeight {
+    Scale(i32),
+    Pixels(i32),
+}
+
+impl LineHeight {
+    pub(super) fn resolve(self, size: u16) -> i32 {
+        let size = i32::from(size);
+        match self {
+            Self::Scale(scale) => size * scale / 100,
+            Self::Pixels(pixels) => pixels,
+        }
+        .clamp(size, size * 4)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Display {
     None,
@@ -81,6 +107,13 @@ pub(super) struct Style {
     /// `text-decoration`, inherited so `a { text-decoration: none }` reaches
     /// the words inside nested elements. `None` underlines only links.
     pub(super) underline: Option<bool>,
+    pub(super) bold: bool,
+    pub(super) align: Align,
+    pub(super) line_height: Option<LineHeight>,
+    /// Border widths per side, laid out like extra padding.
+    pub(super) border: [i32; 4],
+    /// Border colors per side; `None` uses the text color.
+    pub(super) border_color: [Option<Color>; 4],
 }
 
 impl Default for Style {
@@ -104,6 +137,11 @@ impl Default for Style {
             transparent: false,
             fixed: false,
             underline: None,
+            bold: false,
+            align: Align::Left,
+            line_height: None,
+            border: [0; 4],
+            border_color: [None; 4],
         }
     }
 }
@@ -128,6 +166,11 @@ enum Property {
     Transparent(bool),
     Fixed(bool),
     Underline(Option<bool>),
+    Bold(bool),
+    Align(Align),
+    LineHeight(Option<LineHeight>),
+    BorderWidth(Side, i32),
+    BorderColor(Side, Option<Color>),
 }
 
 impl Property {
@@ -151,6 +194,11 @@ impl Property {
             Self::Transparent(_) => 21,
             Self::Fixed(_) => 22,
             Self::Underline(_) => 23,
+            Self::Bold(_) => 24,
+            Self::Align(_) => 25,
+            Self::LineHeight(_) => 26,
+            Self::BorderWidth(side, _) => 27 + side as usize,
+            Self::BorderColor(side, _) => 31 + side as usize,
         }
     }
 
@@ -174,6 +222,11 @@ impl Property {
             Self::Transparent(value) => style.transparent = value,
             Self::Fixed(value) => style.fixed = value,
             Self::Underline(value) => style.underline = value,
+            Self::Bold(value) => style.bold = value,
+            Self::Align(value) => style.align = value,
+            Self::LineHeight(value) => style.line_height = value,
+            Self::BorderWidth(side, value) => style.border[side as usize] = value,
+            Self::BorderColor(side, value) => style.border_color[side as usize] = value,
         }
     }
 }
@@ -273,6 +326,9 @@ impl Stylesheet {
             color: inherited.color,
             size: inherited.size,
             underline: inherited.underline,
+            bold: inherited.bold,
+            align: inherited.align,
+            line_height: inherited.line_height,
             ..Style::default()
         };
         if is_block(name) || matches!(name, "html" | "body" | "pre" | "nav" | "aside") {
@@ -284,11 +340,15 @@ impl Stylesheet {
             "h1" => {
                 style.size = 32;
                 style.margin = [Some(8); 4];
+                style.bold = true;
             }
             "h2" => {
                 style.size = 24;
                 style.margin = [Some(8); 4];
+                style.bold = true;
             }
+            "h3" | "h4" | "h5" | "h6" | "b" | "strong" | "th" => style.bold = true,
+            "center" => style.align = Align::Center,
             "a" if attr(attrs, "href").is_some() => style.color = Color(26, 81, 167),
             _ => {}
         }
@@ -539,10 +599,88 @@ fn declarations(source: &str, viewport: i32) -> impl Iterator<Item = Property> +
             let value = value
                 .strip_suffix("!important")
                 .map_or(value.as_str(), str::trim_end);
-            declaration(&name, value, viewport)
+            border(&name, value, viewport).or_else(|| {
+                declaration(&name, value, viewport)
+                    .map(|properties| properties.into_iter().flatten().collect())
+            })
         })
         .flatten()
-        .flatten()
+}
+
+/// `border`, `border-<side>`, `border-width`, `border-color` and
+/// `border-<side>-width|color`. Styles other than `none` and `hidden` draw
+/// as solid lines.
+fn border(name: &str, value: &str, viewport: i32) -> Option<Vec<Property>> {
+    let rest = name.strip_prefix("border")?;
+    let (sides, part) = match rest {
+        "" => (Side::ALL.to_vec(), ""),
+        "-width" => (Side::ALL.to_vec(), "width"),
+        "-color" => (Side::ALL.to_vec(), "color"),
+        "-style" => (Side::ALL.to_vec(), "style"),
+        _ => {
+            let rest = rest.strip_prefix('-')?;
+            let (side, part) = rest.split_once('-').unwrap_or((rest, ""));
+            (vec![Side::parse(side)?], part)
+        }
+    };
+    let mut width = None;
+    let mut color_value = None;
+    match part {
+        "width" => width = Some(border_width(value, viewport)?),
+        "color" => color_value = Some(color(value)),
+        "style" if matches!(value, "none" | "hidden") => width = Some(0),
+        "style" => return Some(Vec::new()),
+        "" => {
+            for token in tokens(value) {
+                if matches!(token, "none" | "hidden") {
+                    width = Some(0);
+                } else if let Some(pixels) = border_width(token, viewport) {
+                    width = width.or(Some(pixels));
+                } else if let Some(parsed) = color(token) {
+                    color_value = Some(Some(parsed));
+                }
+            }
+            // A border with a style but no width uses the 3 px `medium` width.
+            if width.is_none()
+                && tokens(value).any(|token| {
+                    matches!(
+                        token,
+                        "solid"
+                            | "dashed"
+                            | "dotted"
+                            | "double"
+                            | "groove"
+                            | "ridge"
+                            | "inset"
+                            | "outset"
+                    )
+                })
+            {
+                width = Some(3);
+            }
+            color_value = color_value.or(Some(None));
+        }
+        _ => return None,
+    }
+    let mut properties = Vec::new();
+    for side in sides {
+        if let Some(width) = width {
+            properties.push(Property::BorderWidth(side, width));
+        }
+        if let Some(color) = color_value {
+            properties.push(Property::BorderColor(side, color));
+        }
+    }
+    Some(properties)
+}
+
+fn border_width(value: &str, viewport: i32) -> Option<i32> {
+    match value {
+        "thin" => Some(1),
+        "medium" => Some(3),
+        "thick" => Some(5),
+        _ => length(value, viewport, 16).filter(|width| (0..=64).contains(width)),
+    }
 }
 
 fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Property>; 4]> {
@@ -566,6 +704,26 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
             } < 0.05,
         ),
         "position" => Property::Fixed(value == "fixed"),
+        "font-weight" => Property::Bold(match value {
+            "bold" | "bolder" => true,
+            "normal" | "lighter" => false,
+            _ => value.parse::<u16>().ok()? >= 600,
+        }),
+        "font"
+            if value
+                .split_ascii_whitespace()
+                .any(|part| matches!(part, "bold" | "bolder" | "600" | "700" | "800" | "900")) =>
+        {
+            Property::Bold(true)
+        }
+        "text-align" => Property::Align(match value {
+            "center" | "-webkit-center" => Align::Center,
+            "right" | "end" | "-webkit-right" => Align::Right,
+            "left" | "start" | "justify" | "-webkit-left" => Align::Left,
+            _ => return None,
+        }),
+        "line-height" if value == "normal" => Property::LineHeight(None),
+        "line-height" => Property::LineHeight(Some(line_height(value, viewport)?)),
         "text-decoration" | "text-decoration-line" => Property::Underline(match value {
             "none" => Some(false),
             _ if value.contains("underline") => Some(true),
@@ -754,6 +912,22 @@ fn tokens(value: &str) -> impl Iterator<Item = &str> {
     }
     parts.push(&value[start..]);
     parts.into_iter().filter(|part| !part.is_empty())
+}
+
+fn line_height(value: &str, viewport: i32) -> Option<LineHeight> {
+    let scale = |number: f32| (number * 100.0).round() as i32;
+    if let Ok(number) = value.parse::<f32>() {
+        return Some(LineHeight::Scale(scale(number)));
+    }
+    if let Some(percent) = value.strip_suffix('%') {
+        return Some(LineHeight::Scale(scale(
+            percent.parse::<f32>().ok()? / 100.0,
+        )));
+    }
+    if let Some(em) = value.strip_suffix("em").filter(|_| !value.ends_with("rem")) {
+        return Some(LineHeight::Scale(scale(em.parse().ok()?)));
+    }
+    Some(LineHeight::Pixels(length(value, viewport, 16)?))
 }
 
 fn transparent(value: &str) -> bool {
