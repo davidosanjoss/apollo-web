@@ -1,6 +1,8 @@
+mod address;
 mod workspaces;
 
 use crate::{network, worker::Renderer};
+use address::AddressBar;
 use apollo_engine::{
     Node,
     layout::{Color, Page, Paint, layout},
@@ -57,6 +59,8 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         .build()
         .map_err(|error| error.to_string())?;
     let mut events = sdl.event_pump()?;
+    let mut address = AddressBar::default();
+    video.text_input().stop();
     let (width, _) = canvas.output_size()?;
     let mut tabs = vec![Tab::new(browser, 0)];
     tabs[0].page = tabs[0].browser.page(&mut fonts, width as i32)?;
@@ -99,6 +103,7 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                         .map_err(|error| error.to_string())?;
                 }
                 workspaces.draw_panel(&mut canvas, &mut fonts, &tabs, active)?;
+                address.draw(&mut canvas, &mut fonts, width)?;
             }
             canvas.present();
             redraw = false;
@@ -117,6 +122,12 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         } else {
             events.wait_event()
         };
+        if workspaces.is_some()
+            && address.handle(&event, &mut tabs[active].browser, &video, width as i32)
+        {
+            redraw = true;
+            continue;
+        }
         if let Some(workspaces) = &mut workspaces
             && workspaces.handle(&event, &mut tabs, &mut active, width as i32)
         {
@@ -342,6 +353,22 @@ impl Browser {
             Err(error) => self.message = Some(error),
         }
         true
+    }
+
+    fn visit(&mut self, address: &str, width: i32) -> Result<(), String> {
+        let url = network::parse(address)?;
+        let remote = self.remote.as_mut().expect("network tab");
+        if remote.job.is_some() {
+            return Err("Aguarde a navegação em andamento.".into());
+        }
+        remote.width = width;
+        let action = if remote.url == url {
+            Action::Reload
+        } else {
+            Action::Follow
+        };
+        remote.start(action, url, None);
+        Ok(())
     }
 
     fn follow_at(&mut self, href: &str, width: i32) -> bool {

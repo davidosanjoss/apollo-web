@@ -10,6 +10,6 @@ Os testes de sandbox verificam essa política nas plataformas registradas no [ro
 
 ## Relatar uma falha
 
-Quando o repositório estiver publicado no GitHub, use a opção **Report a vulnerability** na aba **Security** do repositório. Para uma cópia privada, envie a descrição diretamente ao responsável pela distribuição por um canal privado acordado com ele. Inclua a versão, a distribuição e o comportamento observado. Use exemplos mínimos com dados fictícios.
+Use a opção **Report a vulnerability** na aba **Security** para enviar o relato de forma privada. [Canal de segurança do Apollo Web](https://github.com/davidosanjoss/apollo-web/security/advisories/new) Para uma cópia privada, envie a descrição diretamente ao responsável pela distribuição por um canal privado acordado com ele. Inclua a versão, a distribuição e o comportamento observado. Use exemplos mínimos com dados fictícios.
 
 A triagem determina as versões afetadas, prepara um teste de regressão e coordena a divulgação com quem reportou. Nos casos que exigirem uma correção, o aviso acompanhará a versão corrigida e indicará os passos de atualização.

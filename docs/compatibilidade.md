@@ -17,4 +17,4 @@ O alfa empacotado inclui testes próprios de geometria, pintura, rede e recursos
 
 ## Versão em desenvolvimento
 
-Em `0.1.0-alpha.2`, o motor aceita seletores descendentes, o combinador de filho direto `>` e `:first-child`. A suíte compara a pintura de quatro pares importados do Web Platform Tests. [Proveniência e método](../engine/tests/wpt/README.md)
+Em `0.1.0-alpha.2`, o motor aceita seletores descendentes, o combinador de filho direto `>` e `:first-child`. O layout de blocos inclui largura em porcentagem, altura em px, largura máxima, `box-sizing`, margens horizontais automáticas e valores de margem e padding por lado. A suíte compara a pintura de quatro pares importados do Web Platform Tests. [Proveniência e método](../engine/tests/wpt/README.md)

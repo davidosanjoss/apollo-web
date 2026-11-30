@@ -319,7 +319,7 @@ impl Workspaces {
             .count();
         let total = tabs.iter().filter(|tab| tab.workspace == workspace).count();
         format!(
-            "{WINDOW_TITLE} · {} · Aba {number}/{total} · F2 Recursos",
+            "{WINDOW_TITLE} · {} · Aba {number}/{total} · Ctrl+L Endereço · F2 Recursos",
             NAMES[workspace]
         )
     }

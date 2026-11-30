@@ -2,7 +2,7 @@
 
 Navegador experimental de código aberto com motor próprio em Rust. O protótipo abre HTML local no terminal e em uma janela Linux. O [GDD](GDD.md) descreve a arquitetura proposta e os marcos até o alfa.
 
-O candidato empacotado `0.1.0-alpha.1` tem um [roteiro de build e pacotes](docs/alfa-linux.md), uma [matriz de compatibilidade](docs/compatibilidade.md), [instruções de contribuição](CONTRIBUTING.md) e uma [política de segurança](SECURITY.md).
+O [alfa publicado `0.1.0-alpha.1`](https://github.com/davidosanjoss/apollo-web/releases/tag/v0.1.0-alpha.1) tem um [roteiro de build e pacotes](docs/alfa-linux.md), uma [matriz de compatibilidade](docs/compatibilidade.md), [instruções de contribuição](CONTRIBUTING.md) e uma [política de segurança](SECURITY.md).
 
 ## Primeira demonstração
 
@@ -28,7 +28,7 @@ cargo run --locked -p apollo-cli --features desktop -- window fixtures/pagina-es
 
 Redimensione a janela para recalcular as quebras de linha. Use a roda, as setas, Page Up, Page Down, Home ou End para rolar. Os links abrem arquivos HTML relativos dentro da pasta inicial. Use Voltar ou Backspace para retornar, F5 para recarregar e Esc para fechar.
 
-O motor calcula a cascata por especificidade, ordem de origem no documento e estilo em atributo. O subconjunto inicial aceita seletores de tag, classe e ID, combinadores de filho direto e descendente, `:first-child`, listas de seletores e regras em `<style>`. As propriedades incluem `display`, `color`, `background-color`, `font-size`, `margin`, `padding` e `width`. Medidas são inteiros em px nos intervalos aceitos; cores são nomes básicos ou valores hexadecimais de três ou seis dígitos. Cor e tamanho do texto são herdados. O layout simplifica margens, fluxo de texto e caixas e usa uma única família de fonte. Folhas externas, regras condicionais e JavaScript ficam para marcos posteriores.
+O motor calcula a cascata por especificidade, ordem de origem no documento e estilo em atributo. O subconjunto inicial aceita seletores de tag, classe e ID, combinadores de filho direto e descendente, `:first-child`, listas de seletores e regras em `<style>`. As propriedades incluem `display`, `color`, `background-color`, `font-size`, `margin`, `padding`, `width`, `max-width`, `height` e `box-sizing`. O modelo de blocos aceita valores por lado, margens horizontais automáticas e larguras em px ou em porcentagem. As cores são nomes básicos ou valores hexadecimais de três ou seis dígitos. Cor e tamanho do texto são herdados. O layout simplifica margens, fluxo de texto e caixas e usa uma única família de fonte. Folhas externas, regras condicionais e JavaScript ficam para marcos posteriores.
 
 A primeira medição do build release no Linux sob Xvfb, com a fixture e janela de 900 × 650, registrou cerca de 67 MiB de PSS e 121 MiB de RSS após o desenho. A captura usada no teste incluiu sondagem e esperas fixas, então essa execução serve para validar a janela e medir memória, sem estabelecer uma meta de tempo de inicialização.
 
@@ -60,7 +60,7 @@ Antes de buscar o documento, o navegador verifica se o renderizador isolado cons
 
 O processo principal valida o tamanho, a versão e os campos da resposta. O renderizador tem prazo de três segundos, dois segundos de CPU, 512 MiB de espaço de endereçamento virtual por processo e resposta de até 16 MiB. A interface continua processando eventos durante a busca e conserva a última página desenhada se a busca ou a renderização falhar. Use F5 para recarregar ou siga de novo o link. O modo `window` de arquivos locais continua usando o motor no processo principal.
 
-O alfa usa navegação em loopback. A ampliação para a Web pública depende da validação da política de isolamento e dos limites nas plataformas alvo.
+Na versão de desenvolvimento, use `Ctrl+L` no modo `window-url` para digitar outro endereço de loopback e `Enter` para abrir. `Esc` cancela a edição. O alfa usa navegação em loopback. A ampliação para a Web pública depende da validação da política de isolamento e dos limites nas plataformas alvo.
 
 ## Workspaces e limites de recursos
 

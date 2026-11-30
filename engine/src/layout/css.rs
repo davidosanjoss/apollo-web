@@ -6,6 +6,45 @@ pub(super) use selector::Element;
 use selector::Selector;
 
 const MAX_RULES: usize = 256;
+const PROPERTY_COUNT: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(super) enum Width {
+    Pixels(i32),
+    Percent(i32),
+}
+
+impl Width {
+    pub(super) fn resolve(self, available: i32) -> i32 {
+        match self {
+            Self::Pixels(value) => value,
+            Self::Percent(value) => {
+                (i64::from(available) * i64::from(value) / 100).min(8192) as i32
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl Side {
+    const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "top" => Some(Self::Top),
+            "right" => Some(Self::Right),
+            "bottom" => Some(Self::Bottom),
+            "left" => Some(Self::Left),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Display {
@@ -20,9 +59,12 @@ pub(super) struct Style {
     pub(super) color: Color,
     pub(super) background: Option<Color>,
     pub(super) size: u16,
-    pub(super) margin: i32,
-    pub(super) padding: i32,
-    pub(super) width: Option<i32>,
+    pub(super) margin: [Option<i32>; 4],
+    pub(super) padding: [i32; 4],
+    pub(super) width: Option<Width>,
+    pub(super) max_width: Option<Width>,
+    pub(super) height: Option<i32>,
+    pub(super) border_box: bool,
 }
 
 impl Default for Style {
@@ -32,9 +74,12 @@ impl Default for Style {
             color: Color(28, 33, 39),
             background: None,
             size: 16,
-            margin: 0,
-            padding: 0,
+            margin: [Some(0); 4],
+            padding: [0; 4],
             width: None,
+            max_width: None,
+            height: None,
+            border_box: false,
         }
     }
 }
@@ -45,9 +90,12 @@ enum Property {
     Color(Color),
     Background(Option<Color>),
     Size(u16),
-    Margin(i32),
-    Padding(i32),
-    Width(Option<i32>),
+    Margin(Side, Option<i32>),
+    Padding(Side, i32),
+    Width(Option<Width>),
+    MaxWidth(Option<Width>),
+    Height(Option<i32>),
+    BoxSizing(bool),
 }
 
 impl Property {
@@ -57,9 +105,12 @@ impl Property {
             Self::Color(_) => 1,
             Self::Background(_) => 2,
             Self::Size(_) => 3,
-            Self::Margin(_) => 4,
-            Self::Padding(_) => 5,
-            Self::Width(_) => 6,
+            Self::Margin(side, _) => 4 + side as usize,
+            Self::Padding(side, _) => 8 + side as usize,
+            Self::Width(_) => 12,
+            Self::MaxWidth(_) => 13,
+            Self::Height(_) => 14,
+            Self::BoxSizing(_) => 15,
         }
     }
 
@@ -69,9 +120,12 @@ impl Property {
             Self::Color(value) => style.color = value,
             Self::Background(value) => style.background = value,
             Self::Size(value) => style.size = value,
-            Self::Margin(value) => style.margin = value,
-            Self::Padding(value) => style.padding = value,
+            Self::Margin(side, value) => style.margin[side as usize] = value,
+            Self::Padding(side, value) => style.padding[side as usize] = value,
             Self::Width(value) => style.width = value,
+            Self::MaxWidth(value) => style.max_width = value,
+            Self::Height(value) => style.height = value,
+            Self::BoxSizing(value) => style.border_box = value,
         }
     }
 }
@@ -85,7 +139,7 @@ pub(super) fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a 
 
 struct Rule {
     selector: Selector,
-    declarations: [Option<Property>; 7],
+    declarations: [Option<Property>; PROPERTY_COUNT],
 }
 
 #[derive(Default)]
@@ -134,7 +188,7 @@ impl Stylesheet {
             let Some((selectors, body)) = block.split_once('{') else {
                 continue;
             };
-            let mut properties = [None; 7];
+            let mut properties = [None; PROPERTY_COUNT];
             for property in declarations(body) {
                 properties[property.index()] = Some(property);
             }
@@ -171,15 +225,15 @@ impl Stylesheet {
             style.display = Display::Block;
         }
         match name {
-            "body" => style.padding = 8,
-            "p" => style.margin = 8,
+            "body" => style.padding = [8; 4],
+            "p" => style.margin = [Some(8); 4],
             "h1" => {
                 style.size = 32;
-                style.margin = 8;
+                style.margin = [Some(8); 4];
             }
             "h2" => {
                 style.size = 24;
-                style.margin = 8;
+                style.margin = [Some(8); 4];
             }
             "a" if attr(attrs, "href").is_some() => style.color = Color(26, 81, 167),
             _ => {}
@@ -201,27 +255,96 @@ impl Stylesheet {
 }
 
 fn declarations(source: &str) -> impl Iterator<Item = Property> + '_ {
-    source.split(';').filter_map(|item| {
-        let (name, value) = item.split_once(':')?;
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "display" => Some(Property::Display(match value {
-                "block" => Display::Block,
-                "inline" => Display::Inline,
-                "none" => Display::None,
-                _ => return None,
-            })),
-            "color" => color(value).map(Property::Color),
-            "background-color" if value == "transparent" => Some(Property::Background(None)),
-            "background-color" => color(value).map(|color| Property::Background(Some(color))),
-            "font-size" => pixels(value, 8, 96).map(|size| Property::Size(size as u16)),
-            "margin" => pixels(value, 0, 256).map(Property::Margin),
-            "padding" => pixels(value, 0, 256).map(Property::Padding),
-            "width" if value == "auto" => Some(Property::Width(None)),
-            "width" => pixels(value, 1, 8192).map(|width| Property::Width(Some(width))),
-            _ => None,
+    source
+        .split(';')
+        .filter_map(|item| {
+            let (name, value) = item.split_once(':')?;
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_ascii_lowercase();
+            declaration(&name, &value)
+        })
+        .flatten()
+        .flatten()
+}
+
+fn declaration(name: &str, value: &str) -> Option<[Option<Property>; 4]> {
+    let property = match name {
+        "display" => Property::Display(match value {
+            "block" => Display::Block,
+            "inline" => Display::Inline,
+            "none" => Display::None,
+            _ => return None,
+        }),
+        "color" => Property::Color(color(value)?),
+        "background-color" if value == "transparent" => Property::Background(None),
+        "background-color" => Property::Background(Some(color(value)?)),
+        "font-size" => Property::Size(pixels(value, 8, 96)? as u16),
+        "width" if value == "auto" => Property::Width(None),
+        "width" => Property::Width(Some(width(value)?)),
+        "max-width" if value == "none" => Property::MaxWidth(None),
+        "max-width" => Property::MaxWidth(Some(width(value)?)),
+        "height" if value == "auto" => Property::Height(None),
+        "height" => Property::Height(Some(pixels(value, 0, 8192)?)),
+        "box-sizing" if value == "border-box" => Property::BoxSizing(true),
+        "box-sizing" if value == "content-box" => Property::BoxSizing(false),
+        "margin" => {
+            let sides = shorthand(value, margin)?;
+            return Some(std::array::from_fn(|i| {
+                Some(Property::Margin(Side::ALL[i], sides[i]))
+            }));
         }
-    })
+        "padding" => {
+            let sides = shorthand(value, |value| pixels(value, 0, 256))?;
+            return Some(std::array::from_fn(|i| {
+                Some(Property::Padding(Side::ALL[i], sides[i]))
+            }));
+        }
+        _ if let Some(side) = name.strip_prefix("margin-").and_then(Side::parse) => {
+            Property::Margin(side, margin(value)?)
+        }
+        _ if let Some(side) = name.strip_prefix("padding-").and_then(Side::parse) => {
+            Property::Padding(side, pixels(value, 0, 256)?)
+        }
+        _ => return None,
+    };
+    Some([Some(property), None, None, None])
+}
+
+fn shorthand<T: Copy>(value: &str, parse: impl Fn(&str) -> Option<T>) -> Option<[T; 4]> {
+    let mut parts = value.split_ascii_whitespace();
+    let top = parse(parts.next()?)?;
+    let Some(right) = parts.next() else {
+        return Some([top; 4]);
+    };
+    let right = parse(right)?;
+    let Some(bottom) = parts.next() else {
+        return Some([top, right, top, right]);
+    };
+    let bottom = parse(bottom)?;
+    let left = match parts.next() {
+        Some(value) => parse(value)?,
+        None => right,
+    };
+    parts.next().is_none().then_some([top, right, bottom, left])
+}
+
+fn margin(value: &str) -> Option<Option<i32>> {
+    if value == "auto" {
+        Some(None)
+    } else {
+        pixels(value, 0, 256).map(Some)
+    }
+}
+
+fn width(value: &str) -> Option<Width> {
+    if let Some(value) = value.strip_suffix('%') {
+        let percent = value.parse().ok()?;
+        (0..=1000)
+            .contains(&percent)
+            .then_some(Width::Percent(percent))
+    } else {
+        pixels(value, 0, 8192).map(Width::Pixels)
+    }
 }
 
 fn pixels(value: &str, min: i32, max: i32) -> Option<i32> {

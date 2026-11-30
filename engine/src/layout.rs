@@ -5,6 +5,8 @@ mod css;
 use crate::{Node, html_space};
 use css::{Display, Element, Style, Stylesheet};
 
+const MAX_LAYOUT_EXTENT: i32 = 128 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Color(pub u8, pub u8, pub u8);
@@ -58,8 +60,7 @@ impl Page {
 
     #[cfg(feature = "serde")]
     pub fn validate(&self) -> bool {
-        const LIMIT: i32 = 128 * 1024 * 1024;
-        (0..=LIMIT).contains(&self.height)
+        (0..=MAX_LAYOUT_EXTENT).contains(&self.height)
             && self
                 .links
                 .iter()
@@ -86,7 +87,7 @@ impl Page {
                 };
                 [bounds.x, bounds.y, bounds.width, bounds.height]
                     .into_iter()
-                    .all(|value| (0..=LIMIT).contains(&value))
+                    .all(|value| (0..=MAX_LAYOUT_EXTENT).contains(&value))
             })
     }
 
@@ -118,10 +119,15 @@ pub fn layout(nodes: &[Node], width: i32, measure: impl FnMut(&str, u16) -> i32)
         y: 0,
         ancestors: Vec::new(),
     };
-    let mut line = Line::new(0, width.max(1));
+    let mut line = Line::new(0, width.clamp(1, 8192));
     state.nodes(nodes, Style::default(), None, &mut line);
     state.finish_line(&mut line);
-    state.page.height = state.y;
+    state.page.height = state.page.commands.iter().fold(state.y, |height, command| {
+        let bounds = match command {
+            Paint::Fill(bounds, _) | Paint::Text { bounds, .. } => bounds,
+        };
+        height.max((bounds.y + bounds.height).min(MAX_LAYOUT_EXTENT))
+    });
     state.page
 }
 
@@ -155,7 +161,7 @@ struct Layout<'a, 'nodes, F> {
 
 impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
     fn finish_line(&mut self, line: &mut Line) {
-        self.y += line.height;
+        self.advance(line.height);
         *line = Line::new(line.left, line.right);
     }
 
@@ -219,12 +225,38 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
         }
     }
 
+    fn advance(&mut self, height: i32) {
+        self.y = (self.y + height).min(MAX_LAYOUT_EXTENT);
+    }
+
     fn block(&mut self, nodes: &'nodes [Node], style: Style, link: Option<usize>, line: &mut Line) {
         self.finish_line(line);
-        self.y += style.margin;
-        let x = (line.left + style.margin).min(line.right - 1);
-        let available = (line.right - x - style.margin).max(1);
-        let width = style.width.unwrap_or(available).min(available);
+        let [top, right, bottom, left] = style.margin;
+        let [pad_top, pad_right, pad_bottom, pad_left] = style.padding;
+        self.advance(top.unwrap_or(0));
+        let containing = (line.right - line.left).max(0);
+        let space = (containing - left.unwrap_or(0) - right.unwrap_or(0)).max(0);
+        let horizontal_padding = pad_left + pad_right;
+        let border_width = |value: i32| {
+            if style.border_box {
+                value.max(horizontal_padding)
+            } else {
+                value + horizontal_padding
+            }
+        };
+        let mut width = style.width.map_or(space.max(horizontal_padding), |value| {
+            border_width(value.resolve(containing))
+        });
+        if let Some(max_width) = style.max_width {
+            width = width.min(border_width(max_width.resolve(containing)));
+        }
+        let remaining = (space - width).max(0);
+        let offset = left.unwrap_or(if right.is_none() {
+            remaining / 2
+        } else {
+            remaining
+        });
+        let x = line.left + offset;
         let mut bounds = Rect {
             x,
             y: self.y,
@@ -237,17 +269,25 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
             (index, color)
         });
 
-        let padding = style.padding.min((width - 1) / 2);
-        let mut inner = Line::new(x + padding, x + width - padding);
-        self.y += style.padding;
+        let content_left = x + pad_left;
+        let mut inner = Line::new(content_left, (x + width - pad_right).max(content_left));
+        self.advance(pad_top);
         self.nodes(nodes, style, link, &mut inner);
         self.finish_line(&mut inner);
-        self.y += style.padding;
+
+        let padding = pad_top + pad_bottom;
+        let height = match style.height {
+            Some(height) if style.border_box => height.max(padding),
+            Some(height) => height + padding,
+            None => self.y - bounds.y + pad_bottom,
+        };
+        self.y = bounds.y;
+        self.advance(height.min(MAX_LAYOUT_EXTENT));
         bounds.height = self.y - bounds.y;
         if let Some((index, color)) = fill {
             self.page.commands[index] = Paint::Fill(bounds, color);
         }
-        self.y += style.margin;
+        self.advance(bottom.unwrap_or(0));
     }
 
     fn text(&mut self, mut text: &str, style: Style, link: Option<usize>, line: &mut Line) {
@@ -388,9 +428,94 @@ mod tests {
     }
 
     #[test]
+    fn resolves_box_sizing_percentages_and_automatic_margins() {
+        let page = page(
+            "<div style='width:50%;max-width:90px;margin:2px auto;padding:4px 10px;height:12px;background-color:red'></div>
+             <div style='width:50%;max-width:90px;margin:2px auto;padding:4px 10px;height:12px;box-sizing:border-box;background-color:blue'></div>",
+            200,
+        );
+        assert_eq!(
+            page.commands,
+            [
+                Paint::Fill(
+                    Rect {
+                        x: 45,
+                        y: 2,
+                        width: 110,
+                        height: 20
+                    },
+                    Color(255, 0, 0)
+                ),
+                Paint::Fill(
+                    Rect {
+                        x: 55,
+                        y: 26,
+                        width: 90,
+                        height: 12
+                    },
+                    Color(0, 0, 255)
+                ),
+            ]
+        );
+        assert_eq!(page.height, 40);
+    }
+
+    #[test]
+    fn applies_shorthand_and_longhand_in_cascade_order() {
+        let page = page(
+            "<style>
+               div { margin:1px 2px 3px; margin-left:4px; padding-right:99px; padding:2px 3px 4px 5px; }
+               #card { padding-left:9px; }
+             </style>
+             <div id=card style='padding-bottom:6px;background-color:#123'>a</div>",
+            100,
+        );
+        assert_eq!(
+            page.commands,
+            [
+                Paint::Fill(
+                    Rect {
+                        x: 4,
+                        y: 1,
+                        width: 94,
+                        height: 32
+                    },
+                    Color(17, 34, 51)
+                ),
+                Paint::Text {
+                    bounds: Rect {
+                        x: 13,
+                        y: 3,
+                        width: 5,
+                        height: 24
+                    },
+                    value: "a".into(),
+                    size: 16,
+                    color: Color(28, 33, 39),
+                    link: None
+                },
+            ]
+        );
+        assert_eq!(page.height, 36);
+    }
+
+    #[test]
+    fn retains_scrollable_paint_beyond_a_fixed_height_block() {
+        let page = page(
+            "<div style='height:0;background-color:red'>a<br>b<br>c</div><div>next</div>",
+            100,
+        );
+        assert_eq!(page.height, 72);
+        assert!(
+            matches!(&page.commands.last().unwrap(), Paint::Text { bounds, value, .. }
+            if bounds.y == 0 && value == "next")
+        );
+    }
+
+    #[test]
     fn paints_background_before_wrapped_text_and_hits_link_bounds() {
         let page = page(
-            "<div style='width: 30px; margin: 2px; padding: 4px; background-color: #abc'>
+            "<div style='width: 30px; box-sizing: border-box; margin: 2px; padding: 4px; background-color: #abc'>
                  <a href='next.html'>abc def</a>
              </div>",
             100,
