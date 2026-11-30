@@ -15,6 +15,13 @@ pub(in crate::layout) struct Selector {
     rest: Vec<(Combinator, Compound)>,
 }
 
+pub(super) enum Key<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+    Any,
+}
+
 #[derive(Clone, Copy)]
 enum Combinator {
     Child,
@@ -32,7 +39,7 @@ struct Compound {
 impl Selector {
     pub(in crate::layout) fn parse(source: &str) -> Option<Self> {
         let source = source.trim_matches(html_space);
-        if source.len() > 128 {
+        if source.len() > 256 {
             return None;
         }
         let (first, mut source) = Compound::parse(source)?;
@@ -54,6 +61,23 @@ impl Selector {
             source = next;
         }
         Some(Self { first, rest })
+    }
+
+    /// The most selective part of the rightmost compound, used to index rules.
+    pub(super) fn key(&self) -> Key<'_> {
+        let target = self
+            .rest
+            .last()
+            .map_or(&self.first, |(_, compound)| compound);
+        if let Some(id) = target.ids.first() {
+            Key::Id(id)
+        } else if let Some(class) = target.classes.first() {
+            Key::Class(class)
+        } else if let Some(tag) = &target.tag {
+            Key::Tag(tag)
+        } else {
+            Key::Any
+        }
     }
 
     pub(super) fn specificity(&self) -> (usize, usize, usize) {

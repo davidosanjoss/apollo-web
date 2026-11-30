@@ -257,7 +257,7 @@ pub fn layout_with_assets(
     width: i32,
     measure: impl FnMut(&str, u16) -> i32,
 ) -> Page {
-    let sheet = Stylesheet::from_document(nodes, &assets.styles);
+    let sheet = Stylesheet::from_document(nodes, &assets.styles, width.clamp(1, 8192));
     let mut state = Layout {
         page: Page {
             commands: Vec::new(),

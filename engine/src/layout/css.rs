@@ -1,12 +1,14 @@
 use super::Color;
-use crate::{Node, is_block};
+use crate::{Node, html_space, is_block};
+use std::collections::HashMap;
 
 pub(super) mod selector;
 pub(super) use selector::Element;
-use selector::Selector;
+use selector::{Key, Selector};
 
-const MAX_RULES: usize = 256;
-const PROPERTY_COUNT: usize = 20;
+/// Selectors kept after parsing; large news portals ship a few thousand.
+const MAX_RULES: usize = 8192;
+const PROPERTY_COUNT: usize = 23;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -70,6 +72,12 @@ pub(super) struct Style {
     pub(super) gap: i32,
     pub(super) flex_grow: i32,
     pub(super) zero_basis: bool,
+    /// `visibility: hidden`, `opacity: 0` and `position: fixed` remove the
+    /// element. Without JavaScript, fixed overlays such as menus, modals and
+    /// banners never open, and invisible boxes would only take up space.
+    pub(super) invisible: bool,
+    pub(super) transparent: bool,
+    pub(super) fixed: bool,
 }
 
 impl Default for Style {
@@ -89,6 +97,9 @@ impl Default for Style {
             gap: 0,
             flex_grow: 0,
             zero_basis: false,
+            invisible: false,
+            transparent: false,
+            fixed: false,
         }
     }
 }
@@ -109,6 +120,9 @@ enum Property {
     Gap(i32),
     FlexGrow(i32),
     ZeroBasis(bool),
+    Invisible(bool),
+    Transparent(bool),
+    Fixed(bool),
 }
 
 impl Property {
@@ -128,6 +142,9 @@ impl Property {
             Self::Gap(_) => 17,
             Self::FlexGrow(_) => 18,
             Self::ZeroBasis(_) => 19,
+            Self::Invisible(_) => 20,
+            Self::Transparent(_) => 21,
+            Self::Fixed(_) => 22,
         }
     }
 
@@ -147,6 +164,9 @@ impl Property {
             Self::Gap(value) => style.gap = value,
             Self::FlexGrow(value) => style.flex_grow = value,
             Self::ZeroBasis(value) => style.zero_basis = value,
+            Self::Invisible(value) => style.invisible = value,
+            Self::Transparent(value) => style.transparent = value,
+            Self::Fixed(value) => style.fixed = value,
         }
     }
 }
@@ -166,81 +186,65 @@ struct Rule {
 #[derive(Default)]
 pub(super) struct Stylesheet {
     rules: Vec<Rule>,
+    /// Rule indices grouped by the rightmost id, class or tag of the selector.
+    index: HashMap<String, Vec<u32>>,
+    universal: Vec<u32>,
+}
+
+/// Raw rules in source order, before custom properties are substituted.
+#[derive(Default)]
+struct Source {
+    rules: Vec<(String, String)>,
+    variables: HashMap<String, String>,
 }
 
 impl Stylesheet {
     pub(super) fn from_document(
         nodes: &[Node],
-        external: &std::collections::HashMap<String, String>,
+        external: &HashMap<String, String>,
+        viewport: i32,
     ) -> Self {
+        let mut source = Source::default();
+        collect(nodes, external, viewport, &mut source);
         let mut sheet = Self::default();
-        sheet.collect(nodes, external);
-        sheet.rules.sort_by_key(|rule| rule.selector.specificity());
-        sheet
-    }
-
-    fn collect(&mut self, nodes: &[Node], external: &std::collections::HashMap<String, String>) {
-        for node in nodes {
-            if let Node::Element {
-                name,
-                children,
-                attrs,
-            } = node
-            {
-                match name.as_str() {
-                    "style" => {
-                        for child in children {
-                            if let Node::Text(css) = child {
-                                self.add(css);
-                            }
-                        }
-                    }
-                    "link" if super::assets::stylesheet(attrs) => {
-                        if let Some(css) = attr(attrs, "href").and_then(|href| external.get(href)) {
-                            self.add(css);
-                        }
-                    }
-                    "template" | "script" => {}
-                    _ => self.collect(children, external),
-                }
-            }
-        }
-    }
-
-    fn add(&mut self, source: &str) {
-        let mut css = String::new();
-        let mut remaining = source;
-        while let Some((before, comment)) = remaining.split_once("/*") {
-            css.push_str(before);
-            remaining = comment.split_once("*/").map_or("", |(_, after)| after);
-        }
-        css.push_str(remaining);
-        for block in css
-            .split_inclusive('}')
-            .filter_map(|part| part.strip_suffix('}'))
-        {
-            let Some((selectors, body)) = block.split_once('{') else {
-                continue;
-            };
+        for (selectors, body) in &source.rules {
+            let body = substitute(body, &source.variables);
             let mut properties = [None; PROPERTY_COUNT];
-            for property in declarations(body) {
+            for property in declarations(&body, viewport) {
                 properties[property.index()] = Some(property);
             }
             if properties.iter().all(Option::is_none) {
                 continue;
             }
             for selector in selectors.split(',') {
-                if self.rules.len() == MAX_RULES {
-                    return;
+                if sheet.rules.len() == MAX_RULES {
+                    break;
                 }
                 if let Some(selector) = Selector::parse(selector) {
-                    self.rules.push(Rule {
+                    sheet.rules.push(Rule {
                         selector,
                         declarations: properties,
                     });
                 }
             }
         }
+        // A stable sort keeps source order among selectors of equal specificity.
+        sheet.rules.sort_by_key(|rule| rule.selector.specificity());
+        for (position, rule) in sheet.rules.iter().enumerate() {
+            let position = position as u32;
+            match rule.selector.key() {
+                Key::Id(id) => sheet.index.entry(format!("#{id}")),
+                Key::Class(class) => sheet.index.entry(format!(".{class}")),
+                Key::Tag(tag) => sheet.index.entry(tag.to_owned()),
+                Key::Any => {
+                    sheet.universal.push(position);
+                    continue;
+                }
+            }
+            .or_default()
+            .push(position);
+        }
+        sheet
     }
 
     pub(super) fn style(
@@ -272,7 +276,27 @@ impl Stylesheet {
             "a" if attr(attrs, "href").is_some() => style.color = Color(26, 81, 167),
             _ => {}
         }
-        for rule in &self.rules {
+        let mut candidates = self.universal.clone();
+        let mut bucket = |key: &str| {
+            if let Some(rules) = self.index.get(key) {
+                candidates.extend_from_slice(rules);
+            }
+        };
+        bucket(name);
+        if let Some(id) = attr(attrs, "id") {
+            bucket(&format!("#{id}"));
+        }
+        if let Some(classes) = attr(attrs, "class") {
+            for class in classes.split(html_space).filter(|class| !class.is_empty()) {
+                bucket(&format!(".{class}"));
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        for rule in candidates
+            .into_iter()
+            .map(|index| &self.rules[index as usize])
+        {
             if rule.selector.matches(element, ancestors) {
                 for property in rule.declarations.iter().flatten() {
                     property.apply(&mut style);
@@ -280,78 +304,291 @@ impl Stylesheet {
             }
         }
         if let Some(source) = attr(attrs, "style") {
-            for property in declarations(source) {
+            for property in declarations(source, 0) {
                 property.apply(&mut style);
             }
+        }
+        if style.invisible || style.transparent || style.fixed {
+            style.display = Display::None;
         }
         style
     }
 }
 
-fn declarations(source: &str) -> impl Iterator<Item = Property> + '_ {
+fn collect(nodes: &[Node], external: &HashMap<String, String>, viewport: i32, source: &mut Source) {
+    for node in nodes {
+        if let Node::Element {
+            name,
+            children,
+            attrs,
+        } = node
+        {
+            match name.as_str() {
+                "style" if media_matches(attr(attrs, "media").unwrap_or("all"), viewport) => {
+                    for child in children {
+                        if let Node::Text(css) = child {
+                            source.add(css, viewport);
+                        }
+                    }
+                }
+                "link" if super::assets::stylesheet(attrs) => {
+                    if let Some(css) = attr(attrs, "href").and_then(|href| external.get(href)) {
+                        source.add(css, viewport);
+                    }
+                }
+                "template" | "script" | "style" => {}
+                _ => collect(children, external, viewport, source),
+            }
+        }
+    }
+}
+
+impl Source {
+    fn add(&mut self, css: &str, viewport: i32) {
+        let mut text = String::with_capacity(css.len());
+        let mut remaining = css;
+        while let Some((before, comment)) = remaining.split_once("/*") {
+            text.push_str(before);
+            remaining = comment.split_once("*/").map_or("", |(_, after)| after);
+        }
+        text.push_str(remaining);
+        self.block(&text, viewport, 0);
+    }
+
+    /// Reads a list of rules, entering `@media` blocks that match the viewport
+    /// and `@supports` blocks. Other at-rules, such as `@font-face` and
+    /// `@keyframes`, are skipped with their nested blocks.
+    fn block(&mut self, mut css: &str, viewport: i32, depth: usize) {
+        while self.rules.len() < MAX_RULES * 2 {
+            css = css.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '}' || ch == ';');
+            let Some(open) = css.find(['{', ';']) else {
+                return;
+            };
+            let prelude = css[..open].trim();
+            if css[open..].starts_with(';') {
+                css = &css[open + 1..];
+                continue;
+            }
+            let (body, rest) = block_body(&css[open + 1..]);
+            css = rest;
+            if let Some(rule) = prelude.strip_prefix('@') {
+                let (name, condition) = rule
+                    .split_once(|ch: char| ch.is_whitespace() || ch == '(')
+                    .map_or((rule, ""), |(name, _)| (name, &rule[name.len()..]));
+                let enter = match name.to_ascii_lowercase().as_str() {
+                    "media" => media_matches(condition, viewport),
+                    "supports" | "layer" => true,
+                    _ => false,
+                };
+                if enter && depth < 8 {
+                    self.block(body, viewport, depth + 1);
+                }
+            } else if !prelude.is_empty() {
+                if prelude
+                    .split(',')
+                    .any(|selector| matches!(selector.trim(), ":root" | "html" | "body"))
+                {
+                    for item in body.split(';') {
+                        if let Some((name, value)) = item.split_once(':')
+                            && let Some(name) = name.trim().strip_prefix("--")
+                            && self.variables.len() < 1024
+                        {
+                            self.variables
+                                .insert(name.to_owned(), value.trim().to_owned());
+                        }
+                    }
+                }
+                self.rules.push((prelude.to_owned(), body.to_owned()));
+            }
+        }
+    }
+}
+
+/// Splits a block body at its matching closing brace, skipping strings.
+fn block_body(css: &str) -> (&str, &str) {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in css.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (_, '\\') => escaped = true,
+            (Some(open), _) if ch == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '{') => depth += 1,
+            (None, '}') if depth == 0 => return (&css[..index], &css[index + 1..]),
+            (None, '}') => depth -= 1,
+            _ => {}
+        }
+    }
+    (css, "")
+}
+
+/// Evaluates a media query list against the viewport width. Unknown
+/// features do not match, so rules written for other devices stay out.
+pub(super) fn media_matches(list: &str, viewport: i32) -> bool {
+    list.split(',').any(|query| {
+        let query = query.trim().to_ascii_lowercase();
+        let (negated, query) = match query.strip_prefix("not ") {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, query.strip_prefix("only ").unwrap_or(&query)),
+        };
+        let mut matches = true;
+        for part in query.split(" and ") {
+            let part = part.trim();
+            let result = if let Some(feature) = part
+                .strip_prefix('(')
+                .and_then(|part| part.strip_suffix(')'))
+            {
+                let (name, value) = feature.split_once(':').unwrap_or((feature, ""));
+                let (name, value) = (name.trim(), value.trim());
+                let length = || length(value, viewport, 16);
+                match name {
+                    "min-width" => length().is_some_and(|min| viewport >= min),
+                    "max-width" => length().is_some_and(|max| viewport <= max),
+                    "orientation" => value == "landscape",
+                    "prefers-color-scheme" => value == "light",
+                    "prefers-reduced-motion" => value == "reduce",
+                    "hover" => value == "hover",
+                    "pointer" => value == "fine",
+                    _ => false,
+                }
+            } else {
+                matches!(part, "" | "all" | "screen")
+            };
+            matches &= result;
+        }
+        matches != negated
+    })
+}
+
+/// Replaces `var(--name, fallback)` with root custom properties or the fallback.
+fn substitute<'a>(body: &'a str, variables: &HashMap<String, String>) -> std::borrow::Cow<'a, str> {
+    if !body.contains("var(") {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut text = body.to_owned();
+    // Bounded passes resolve variables that refer to other variables.
+    for _ in 0..4 {
+        if !text.contains("var(") {
+            break;
+        }
+        let mut result = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find("var(") {
+            result.push_str(&rest[..start]);
+            let (inside, after) = parenthesized(&rest[start + 4..]);
+            let (name, fallback) = inside.split_once(',').unwrap_or((inside, ""));
+            let name = name.trim().trim_start_matches("--");
+            result.push_str(variables.get(name).map_or(fallback.trim(), String::as_str));
+            rest = after;
+        }
+        result.push_str(rest);
+        text = result;
+    }
+    std::borrow::Cow::Owned(text)
+}
+
+fn parenthesized(text: &str) -> (&str, &str) {
+    let mut depth = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => return (&text[..index], &text[index + 1..]),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    (text, "")
+}
+
+fn declarations(source: &str, viewport: i32) -> impl Iterator<Item = Property> + '_ {
     source
         .split(';')
-        .filter_map(|item| {
+        .filter_map(move |item| {
             let (name, value) = item.split_once(':')?;
             let name = name.trim().to_ascii_lowercase();
             let value = value.trim().to_ascii_lowercase();
-            declaration(&name, &value)
+            let value = value
+                .strip_suffix("!important")
+                .map_or(value.as_str(), str::trim_end);
+            declaration(&name, value, viewport)
         })
         .flatten()
         .flatten()
 }
 
-fn declaration(name: &str, value: &str) -> Option<[Option<Property>; 4]> {
+fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Property>; 4]> {
+    let px = |value: &str, min, max| {
+        length(value, viewport, 16).filter(|number| (min..=max).contains(number))
+    };
     let property = match name {
         "display" => Property::Display(match value {
-            "block" => Display::Block,
-            "inline" => Display::Inline,
+            "block" | "list-item" | "table" | "grid" | "flow-root" => Display::Block,
+            "inline" | "inline-block" => Display::Inline,
             "none" => Display::None,
-            "flex" => Display::Flex,
+            "flex" | "inline-flex" => Display::Flex,
             _ => return None,
         }),
         "color" => Property::Color(color(value)?),
-        "background-color" if value == "transparent" => Property::Background(None),
+        "visibility" => Property::Invisible(matches!(value, "hidden" | "collapse")),
+        "opacity" => Property::Transparent(
+            match value.strip_suffix('%') {
+                Some(percent) => percent.parse::<f32>().ok()? / 100.0,
+                None => value.parse::<f32>().ok()?,
+            } < 0.05,
+        ),
+        "position" => Property::Fixed(value == "fixed"),
+        "background-color" | "background" if transparent(value) => Property::Background(None),
         "background-color" => Property::Background(Some(color(value)?)),
-        "font-size" => Property::Size(pixels(value, 8, 96)? as u16),
+        "background" => Property::Background(Some(tokens(value).find_map(color)?)),
+        "font-size" => Property::Size(font_size(value, viewport)?),
         "flex" => {
-            let grow = growth(value)?;
+            let grow = match value {
+                "auto" => 1,
+                "none" => 0,
+                _ => growth(value.split_ascii_whitespace().next()?)?,
+            };
             return Some([
                 Some(Property::FlexGrow(grow)),
-                Some(Property::ZeroBasis(true)),
+                Some(Property::ZeroBasis(value != "auto" && value != "none")),
                 None,
                 None,
             ]);
         }
         "flex-grow" => Property::FlexGrow(growth(value)?),
-        "gap" => Property::Gap(pixels(value, 0, 256)?),
-        "flex-direction" if value == "row" => Property::FlexColumn(false),
-        "flex-direction" if value == "column" => Property::FlexColumn(true),
+        "gap" | "column-gap" => Property::Gap(px(value.split_ascii_whitespace().last()?, 0, 256)?),
+        "flex-direction" if value.starts_with("row") => Property::FlexColumn(false),
+        "flex-direction" if value.starts_with("column") => Property::FlexColumn(true),
         "width" if value == "auto" => Property::Width(None),
-        "width" => Property::Width(Some(width(value)?)),
+        "width" => Property::Width(Some(width(value, viewport)?)),
         "max-width" if value == "none" => Property::MaxWidth(None),
-        "max-width" => Property::MaxWidth(Some(width(value)?)),
+        "max-width" => Property::MaxWidth(Some(width(value, viewport)?)),
         "height" if value == "auto" => Property::Height(None),
-        "height" => Property::Height(Some(pixels(value, 0, 8192)?)),
+        "height" => Property::Height(Some(px(value, 0, 8192)?)),
         "box-sizing" if value == "border-box" => Property::BoxSizing(true),
         "box-sizing" if value == "content-box" => Property::BoxSizing(false),
         "margin" => {
-            let sides = shorthand(value, margin)?;
+            let sides = shorthand(value, |value| margin(value, viewport))?;
             return Some(std::array::from_fn(|i| {
                 Some(Property::Margin(Side::ALL[i], sides[i]))
             }));
         }
         "padding" => {
-            let sides = shorthand(value, |value| pixels(value, 0, 256))?;
+            let sides = shorthand(value, |value| px(value, 0, 256))?;
             return Some(std::array::from_fn(|i| {
                 Some(Property::Padding(Side::ALL[i], sides[i]))
             }));
         }
         _ if let Some(side) = name.strip_prefix("margin-").and_then(Side::parse) => {
-            Property::Margin(side, margin(value)?)
+            Property::Margin(side, margin(value, viewport)?)
         }
         _ if let Some(side) = name.strip_prefix("padding-").and_then(Side::parse) => {
-            Property::Padding(side, pixels(value, 0, 256)?)
+            Property::Padding(side, px(value, 0, 256)?)
         }
         _ => return None,
     };
@@ -376,56 +613,305 @@ fn shorthand<T: Copy>(value: &str, parse: impl Fn(&str) -> Option<T>) -> Option<
     parts.next().is_none().then_some([top, right, bottom, left])
 }
 
-fn margin(value: &str) -> Option<Option<i32>> {
+fn margin(value: &str, viewport: i32) -> Option<Option<i32>> {
     if value == "auto" {
         Some(None)
     } else {
-        pixels(value, 0, 256).map(Some)
+        // Negative margins are not supported; clamp them to zero.
+        length(value, viewport, 16).map(|number| Some(number.clamp(0, 256)))
     }
 }
 
 fn growth(value: &str) -> Option<i32> {
-    let value = value.parse().ok()?;
-    (0..=64).contains(&value).then_some(value)
+    let value: f32 = value.parse().ok()?;
+    (0.0..=64.0).contains(&value).then(|| value.ceil() as i32)
 }
 
-fn width(value: &str) -> Option<Width> {
+fn width(value: &str, viewport: i32) -> Option<Width> {
     if let Some(value) = value.strip_suffix('%') {
-        let percent = value.parse().ok()?;
-        (0..=1000)
+        let percent: f32 = value.parse().ok()?;
+        (0.0..=1000.0)
             .contains(&percent)
-            .then_some(Width::Percent(percent))
+            .then_some(Width::Percent(percent as i32))
     } else {
-        pixels(value, 0, 8192).map(Width::Pixels)
+        length(value, viewport, 16)
+            .filter(|number| (0..=8192).contains(number))
+            .map(Width::Pixels)
     }
 }
 
-fn pixels(value: &str, min: i32, max: i32) -> Option<i32> {
-    let value = value
-        .strip_suffix("px")
-        .or_else(|| (value == "0").then_some(value))?;
-    let number = value.parse().ok()?;
-    (min..=max).contains(&number).then_some(number)
+/// Converts a CSS length to pixels. `em` uses `font` as its base, `rem`
+/// the 16 px root size, and viewport units the layout width.
+fn length(value: &str, viewport: i32, font: i32) -> Option<i32> {
+    if value == "0" {
+        return Some(0);
+    }
+    let split = value
+        .find(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+')))
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let number: f32 = number.parse().ok()?;
+    let pixels = match unit {
+        "px" => number,
+        "rem" => number * 16.0,
+        "em" => number * font as f32,
+        "pt" => number * 4.0 / 3.0,
+        "vw" => number * viewport as f32 / 100.0,
+        "vh" => number * viewport as f32 * 0.65 / 100.0,
+        _ => return None,
+    };
+    pixels
+        .is_finite()
+        .then(|| pixels.round().clamp(-8192.0, 8192.0) as i32)
+}
+
+fn font_size(value: &str, viewport: i32) -> Option<u16> {
+    let size = match value {
+        "xx-small" => 9,
+        "x-small" => 10,
+        "small" | "smaller" => 13,
+        "medium" => 16,
+        "large" | "larger" => 18,
+        "x-large" => 24,
+        "xx-large" => 32,
+        _ if value.ends_with('%') => {
+            let percent: f32 = value.strip_suffix('%')?.parse().ok()?;
+            (16.0 * percent / 100.0).round() as i32
+        }
+        _ => length(value, viewport, 16)?,
+    };
+    Some(size.clamp(8, 96) as u16)
+}
+
+/// Splits a value at spaces outside parentheses, so `rgb(0 0 0)` stays whole.
+fn tokens(value: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if ch.is_ascii_whitespace() && depth == 0 => {
+                parts.push(&value[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts.into_iter().filter(|part| !part.is_empty())
+}
+
+fn transparent(value: &str) -> bool {
+    matches!(value, "transparent" | "none" | "unset" | "initial")
+        || color_alpha(value).is_some_and(|(_, alpha)| alpha < 0.1)
 }
 
 fn color(value: &str) -> Option<Color> {
+    let (Color(red, green, blue), alpha) = color_alpha(value)?;
+    // Without compositing, translucent colors are blended over white.
+    let blend = |channel: u8| (f32::from(channel) * alpha + 255.0 * (1.0 - alpha)).round() as u8;
+    (alpha >= 0.1).then(|| Color(blend(red), blend(green), blend(blue)))
+}
+
+fn color_alpha(value: &str) -> Option<(Color, f32)> {
+    if let Some(arguments) = value
+        .strip_prefix("rgba(")
+        .or_else(|| value.strip_prefix("rgb("))
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = arguments
+            .split([',', '/', ' '])
+            .filter(|part| !part.is_empty())
+            .collect();
+        let channel = |part: &str| -> Option<u8> {
+            Some(match part.strip_suffix('%') {
+                Some(percent) => (percent.parse::<f32>().ok()? * 2.55)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                None => part.parse::<f32>().ok()?.round().clamp(0.0, 255.0) as u8,
+            })
+        };
+        let alpha = parts.get(3).map_or(Some(1.0), |part| alpha(part))?;
+        return Some((
+            Color(
+                channel(parts.first()?)?,
+                channel(parts.get(1)?)?,
+                channel(parts.get(2)?)?,
+            ),
+            alpha,
+        ));
+    }
+    if let Some(arguments) = value
+        .strip_prefix("hsla(")
+        .or_else(|| value.strip_prefix("hsl("))
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = arguments
+            .split([',', '/', ' '])
+            .filter(|part| !part.is_empty())
+            .collect();
+        let hue: f32 = parts.first()?.trim_end_matches("deg").parse().ok()?;
+        let percent = |part: &str| -> Option<f32> {
+            Some(part.strip_suffix('%')?.parse::<f32>().ok()? / 100.0)
+        };
+        let (saturation, lightness) = (percent(parts.get(1)?)?, percent(parts.get(2)?)?);
+        let alpha = parts.get(3).map_or(Some(1.0), |part| alpha(part))?;
+        let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+        let hue = hue.rem_euclid(360.0) / 60.0;
+        let x = chroma * (1.0 - (hue % 2.0 - 1.0).abs());
+        let (r, g, b) = match hue as u8 {
+            0 => (chroma, x, 0.0),
+            1 => (x, chroma, 0.0),
+            2 => (0.0, chroma, x),
+            3 => (0.0, x, chroma),
+            4 => (x, 0.0, chroma),
+            _ => (chroma, 0.0, x),
+        };
+        let m = lightness - chroma / 2.0;
+        let channel = |value: f32| ((value + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+        return Some((Color(channel(r), channel(g), channel(b)), alpha));
+    }
     let hex = match value {
         "black" => "000000",
         "white" => "ffffff",
         "red" => "ff0000",
         "green" => "008000",
         "blue" => "0000ff",
+        "gray" | "grey" => "808080",
+        "silver" => "c0c0c0",
+        "darkgray" | "darkgrey" => "a9a9a9",
+        "lightgray" | "lightgrey" => "d3d3d3",
+        "whitesmoke" => "f5f5f5",
+        "navy" => "000080",
+        "maroon" => "800000",
+        "orange" => "ffa500",
+        "yellow" => "ffff00",
+        "purple" => "800080",
+        "teal" => "008080",
+        "transparent" => return Some((Color(0, 0, 0), 0.0)),
         _ => value.strip_prefix('#')?,
     };
+    let digit = |index| u8::from_str_radix(hex.get(index..index + 1)?, 16).ok();
+    let pair = |index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok();
     match hex.len() {
-        3 => {
-            let digit = |index| u8::from_str_radix(hex.get(index..index + 1)?, 16).ok();
-            Some(Color(digit(0)? * 17, digit(1)? * 17, digit(2)? * 17))
-        }
-        6 => {
-            let pair = |index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok();
-            Some(Color(pair(0)?, pair(2)?, pair(4)?))
-        }
+        3 | 4 => Some((
+            Color(digit(0)? * 17, digit(1)? * 17, digit(2)? * 17),
+            if hex.len() == 4 {
+                f32::from(digit(3)? * 17) / 255.0
+            } else {
+                1.0
+            },
+        )),
+        6 | 8 => Some((
+            Color(pair(0)?, pair(2)?, pair(4)?),
+            if hex.len() == 8 {
+                f32::from(pair(6)?) / 255.0
+            } else {
+                1.0
+            },
+        )),
         _ => None,
+    }
+}
+
+fn alpha(value: &str) -> Option<f32> {
+    let alpha = match value.strip_suffix('%') {
+        Some(percent) => percent.parse::<f32>().ok()? / 100.0,
+        None => value.parse().ok()?,
+    };
+    Some(f32::clamp(alpha, 0.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheet(css: &str, viewport: i32) -> Stylesheet {
+        let nodes = crate::parse(&format!("<style>{css}</style>")).unwrap();
+        Stylesheet::from_document(&nodes, &HashMap::new(), viewport)
+    }
+
+    fn style(sheet: &Stylesheet, name: &str, class: &str) -> Style {
+        let attrs = vec![("class".to_owned(), class.to_owned())];
+        let element = Element {
+            name,
+            attrs: &attrs,
+            first_child: false,
+        };
+        sheet.style(element, &[], Style::default())
+    }
+
+    #[test]
+    fn media_queries_follow_the_viewport_and_skip_other_at_rules() {
+        let css = "
+            @font-face { font-family: X; src: url(x.woff2) }
+            @keyframes spin { from { width: 1px } to { width: 2px } }
+            .a { padding: 1px }
+            @media print, screen and (min-width: 40em) { .a { padding: 2px } }
+            @media (max-width: 600px) { .a { padding: 3px } }
+            @supports (display: grid) { @media screen { .b { padding: 4px } } }
+            .c { padding: 5px }";
+        let wide = sheet(css, 900);
+        assert_eq!(style(&wide, "div", "a").padding, [2; 4]);
+        assert_eq!(style(&wide, "div", "b").padding, [4; 4]);
+        assert_eq!(style(&wide, "div", "c").padding, [5; 4]);
+        assert_eq!(style(&sheet(css, 500), "div", "a").padding, [3; 4]);
+        assert!(!media_matches("print", 900));
+        assert!(!media_matches("not screen", 900));
+        assert!(media_matches(
+            "only screen and (min-width:768px) and (max-width:1023px)",
+            900
+        ));
+    }
+
+    #[test]
+    fn values_accept_variables_relative_units_and_functional_colors() {
+        let css = ":root { --brand: #00f; --space: 1rem }
+            .a { color: var(--brand); padding: var(--space); margin: var(--missing, 2em) }
+            .b { color: rgb(255 0 0 / 50%) !important; background: hsl(120, 100%, 25%) }
+            .c { background-color: rgba(0, 0, 0, 0); font-size: 1.5rem; width: 50vw }";
+        let sheet = sheet(css, 800);
+        let a = style(&sheet, "p", "a");
+        assert_eq!(a.color, Color(0, 0, 255));
+        assert_eq!(a.padding, [16; 4]);
+        assert_eq!(a.margin, [Some(32); 4]);
+        let b = style(&sheet, "p", "b");
+        assert_eq!(b.color, Color(255, 128, 128));
+        assert_eq!(b.background, Some(Color(0, 128, 0)));
+        let c = style(&sheet, "p", "c");
+        assert_eq!(c.background, None);
+        assert_eq!(c.size, 24);
+        assert_eq!(c.width.map(|width| width.resolve(0)), Some(400));
+    }
+
+    #[test]
+    fn invisible_and_fixed_overlays_leave_the_flow() {
+        let css = "#curtain { position: fixed; opacity: 0; visibility: hidden }
+            .ghost { opacity: 0 } .seen { visibility: visible }
+            .open { opacity: .7; visibility: visible; position: static }";
+        let sheet = sheet(css, 800);
+        assert!(style(&sheet, "div", "ghost").display == Display::None);
+        assert!(style(&sheet, "div", "seen").display == Display::Block);
+        assert!(style(&sheet, "div", "ghost open").display == Display::Block);
+        let attrs = vec![("id".to_owned(), "curtain".to_owned())];
+        let curtain = Element {
+            name: "div",
+            attrs: &attrs,
+            first_child: false,
+        };
+        assert!(sheet.style(curtain, &[], Style::default()).display == Display::None);
+    }
+
+    #[test]
+    fn indexed_rules_keep_specificity_and_source_order() {
+        let css =
+            "div.x { padding: 1px } .x { padding: 2px } * { margin: 3px } .y.x { padding: 4px }";
+        let sheet = sheet(css, 800);
+        assert_eq!(style(&sheet, "div", "x").padding, [1; 4]);
+        assert_eq!(style(&sheet, "span", "x").padding, [2; 4]);
+        assert_eq!(style(&sheet, "span", "y x").padding, [4; 4]);
+        assert_eq!(style(&sheet, "span", "").margin, [Some(3); 4]);
     }
 }
