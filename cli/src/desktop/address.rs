@@ -294,7 +294,7 @@ impl AddressBar {
             .as_ref()
             .is_some_and(|remote| remote.session.mode() == Mode::Public)
         {
-            "Pesquisar com Bing ou digitar endereço"
+            "Pesquisar com Google ou digitar endereço"
         } else if browser.remote.is_some() {
             "Digite um endereço local"
         } else {
@@ -373,8 +373,12 @@ fn destination(mode: Mode, input: &str) -> Result<String, String> {
         return Ok(input.into());
     }
     let mut target =
-        reqwest::Url::parse("https://www.bing.com/search").expect("static search endpoint");
-    target.query_pairs_mut().append_pair("q", input);
+        reqwest::Url::parse("https://www.google.com/search").expect("static search endpoint");
+    target
+        .query_pairs_mut()
+        .append_pair("q", input)
+        .append_pair("ie", "UTF-8")
+        .append_pair("oe", "UTF-8");
     Ok(target.into())
 }
 
@@ -391,11 +395,15 @@ mod tests {
         let input = "aprender Rust + SDL & ação";
         let target = destination(Mode::Public, input).unwrap();
         let url = Mode::Public.parse(&target).unwrap();
-        assert_eq!(url.host_str(), Some("www.bing.com"));
+        assert_eq!(url.host_str(), Some("www.google.com"));
         assert_eq!(url.path(), "/search");
         assert_eq!(
             url.query_pairs().collect::<Vec<_>>(),
-            [("q".into(), input.into())]
+            [
+                ("q".into(), input.into()),
+                ("ie".into(), "UTF-8".into()),
+                ("oe".into(), "UTF-8".into()),
+            ]
         );
         assert!(
             destination(Mode::Loopback, input)
