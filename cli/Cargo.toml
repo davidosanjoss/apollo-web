@@ -16,9 +16,11 @@ serde_json = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 sha2 = { version = "0.10", optional = true }
 tempfile = { version = "3", optional = true }
+png = { version = "0.18", optional = true }
+tokio = { version = "1", features = ["net"], optional = true }
 
 [features]
-desktop = ["dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "apollo-engine/serde"]
+desktop = ["dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "dep:png", "dep:tokio", "apollo-engine/serde"]
 
 [dev-dependencies]
 rcgen = "0.14"

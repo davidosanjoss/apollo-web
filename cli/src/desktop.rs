@@ -1,16 +1,20 @@
 mod address;
 mod workspaces;
 
-use crate::{network, worker::Renderer};
+use crate::{
+    network,
+    subresources::{self, RenderInput},
+    worker::Renderer,
+};
 use address::AddressBar;
 use apollo_engine::{
     Node,
-    layout::{Color, Page, Paint, layout},
+    layout::{Color, Focus, Page, Paint, assets::Assets, forms::ControlKind, layout_with_assets},
     parse,
 };
 use sdl2::{
     event::Event,
-    keyboard::Keycode,
+    keyboard::{Keycode, Mod},
     mouse::MouseButton,
     pixels::Color as SdlColor,
     rect::Rect,
@@ -31,9 +35,13 @@ pub fn run(path: &Path) -> Result<(), String> {
     run_browser(Browser::open(path)?, None)
 }
 
-pub fn run_url(address: &str) -> Result<(), String> {
-    let url = network::parse(address)?;
-    let workspaces = Workspaces::new(url.clone(), Renderer::new(&font_path()?)?)?;
+pub fn run_url(address: &str, mode: network::Mode) -> Result<(), String> {
+    let url = mode.parse(address)?;
+    let renderer = Renderer::new(&font_path()?)?;
+    if mode == network::Mode::Public {
+        renderer.audit()?;
+    }
+    let workspaces = Workspaces::new(url.clone(), renderer, mode)?;
     let initial = workspaces.browser(url, 0);
     run_browser(initial, Some(workspaces))
 }
@@ -103,8 +111,8 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                         .map_err(|error| error.to_string())?;
                 }
                 workspaces.draw_panel(&mut canvas, &mut fonts, &tabs, active)?;
-                address.draw(&mut canvas, &mut fonts, width)?;
             }
+            address.draw(&mut canvas, &mut fonts, width)?;
             canvas.present();
             redraw = false;
         }
@@ -122,9 +130,7 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         } else {
             events.wait_event()
         };
-        if workspaces.is_some()
-            && address.handle(&event, &mut tabs[active].browser, &video, width as i32)
-        {
+        if address.handle(&event, &mut tabs[active].browser, &video, width as i32) {
             redraw = true;
             continue;
         }
@@ -189,6 +195,36 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 ..
             } => browser.scroll = max_scroll,
             Event::KeyDown {
+                keycode: Some(Keycode::RIGHT),
+                keymod,
+                ..
+            } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => {
+                if browser.forward_at(width as i32) {
+                    *page = browser.page(&mut fonts, width as i32)?;
+                }
+            }
+            Event::KeyDown {
+                keycode: Some(Keycode::TAB),
+                keymod,
+                ..
+            } => {
+                browser.focus_next(
+                    page,
+                    viewport,
+                    keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD),
+                );
+            }
+            Event::KeyDown {
+                keycode: Some(Keycode::RETURN | Keycode::KP_ENTER),
+                ..
+            } => {
+                if let Some(focus) = browser.focus
+                    && address.activate(browser, page, focus, &video, width as i32)
+                {
+                    *page = browser.page(&mut fonts, width as i32)?;
+                }
+            }
+            Event::KeyDown {
                 keycode: Some(Keycode::F5),
                 ..
             } => {
@@ -216,10 +252,11 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 y,
                 ..
             } if y >= BAR_HEIGHT => {
-                if let Some(href) = page.link_at(x, y - BAR_HEIGHT + browser.scroll)
-                    && browser.follow_at(href, width as i32)
-                {
-                    *page = browser.page(&mut fonts, width as i32)?;
+                if let Some(focus) = page.focus_at(x, y - BAR_HEIGHT + browser.scroll) {
+                    browser.focus = Some(focus);
+                    if address.activate(browser, page, focus, &video, width as i32) {
+                        *page = browser.page(&mut fonts, width as i32)?;
+                    }
                 }
             }
             _ => continue,
@@ -234,6 +271,9 @@ struct Browser {
     path: PathBuf,
     nodes: Vec<Node>,
     history: Vec<(PathBuf, i32)>,
+    future: Vec<(PathBuf, i32)>,
+    focus: Option<Focus>,
+    form_values: HashMap<usize, String>,
     scroll: i32,
     message: Option<String>,
     remote: Option<Remote>,
@@ -249,6 +289,9 @@ impl Browser {
             path,
             nodes,
             history: Vec::new(),
+            future: Vec::new(),
+            focus: None,
+            form_values: HashMap::new(),
             scroll: 0,
             message: None,
             remote: None,
@@ -256,7 +299,7 @@ impl Browser {
     }
 
     fn page(&self, fonts: &mut Fonts<'_>, width: i32) -> Result<Page, String> {
-        layout_with_fonts(&self.nodes, fonts, width)
+        layout_with_fonts(&self.nodes, Assets::default(), fonts, width)
     }
 
     fn remote(
@@ -269,6 +312,9 @@ impl Browser {
             path: PathBuf::new(),
             nodes: Vec::new(),
             history: Vec::new(),
+            future: Vec::new(),
+            focus: None,
+            form_values: HashMap::new(),
             scroll: 0,
             message: None,
             remote: Some(Remote {
@@ -277,6 +323,7 @@ impl Browser {
                 session,
                 html: None,
                 history: Vec::new(),
+                future: Vec::new(),
                 job: None,
                 width: 0,
             }),
@@ -336,10 +383,18 @@ impl Browser {
                 match job.action {
                     Action::Follow => {
                         remote.history.push((remote.url.clone(), self.scroll));
+                        remote.future.clear();
                         self.scroll = 0;
                     }
                     Action::Back => {
                         if let Some((_, scroll)) = remote.history.pop() {
+                            remote.future.push((remote.url.clone(), self.scroll));
+                            self.scroll = scroll;
+                        }
+                    }
+                    Action::Forward => {
+                        if let Some((_, scroll)) = remote.future.pop() {
+                            remote.history.push((remote.url.clone(), self.scroll));
                             self.scroll = scroll;
                         }
                     }
@@ -349,15 +404,72 @@ impl Browser {
                 remote.html = Some(result.html);
                 *page = result.page;
                 self.message = None;
+                if !matches!(job.action, Action::Resize) {
+                    self.reset_focus();
+                }
             }
             Err(error) => self.message = Some(error),
         }
         true
     }
 
+    fn focus_next(&mut self, page: &Page, viewport: i32, reverse: bool) {
+        let targets = page.focus_order();
+        if targets.is_empty() {
+            self.focus = None;
+            return;
+        }
+        let index = self
+            .focus
+            .and_then(|current| targets.iter().position(|(target, _)| *target == current));
+        let index = index.map_or(if reverse { targets.len() - 1 } else { 0 }, |index| {
+            if reverse {
+                (index + targets.len() - 1) % targets.len()
+            } else {
+                (index + 1) % targets.len()
+            }
+        });
+        let (focus, bounds) = targets[index];
+        self.focus = Some(focus);
+        if bounds.y < self.scroll || bounds.y + bounds.height > self.scroll + viewport {
+            self.scroll = bounds.y;
+        }
+    }
+
+    fn reset_focus(&mut self) {
+        self.focus = None;
+        self.form_values.clear();
+    }
+
+    fn submit_form(&mut self, page: &Page, index: usize, width: i32) -> Result<(), String> {
+        let Some(remote) = &self.remote else {
+            return Err("Formulários usam o modo window-url.".into());
+        };
+        let control = page.controls.get(index).ok_or("Controle indisponível.")?;
+        let form = page
+            .forms
+            .get(control.form)
+            .ok_or("Formulário indisponível.")?;
+        let mut url = remote.session.mode().resolve(&remote.url, &form.action)?;
+        url.set_query(None);
+        {
+            let mut query = url.query_pairs_mut();
+            for (id, field) in page.controls.iter().enumerate() {
+                if field.form == control.form
+                    && !field.name.is_empty()
+                    && (field.kind == ControlKind::Text || id == index)
+                {
+                    let value = self.form_values.get(&id).unwrap_or(&field.value);
+                    query.append_pair(&field.name, value);
+                }
+            }
+        }
+        self.visit(url.as_str(), width)
+    }
+
     fn visit(&mut self, address: &str, width: i32) -> Result<(), String> {
-        let url = network::parse(address)?;
         let remote = self.remote.as_mut().expect("network tab");
+        let url = remote.session.mode().parse(address)?;
         if remote.job.is_some() {
             return Err("Aguarde a navegação em andamento.".into());
         }
@@ -376,7 +488,7 @@ impl Browser {
             return self.follow(href);
         };
         if remote.job.is_none() {
-            match network::resolve(&remote.url, href) {
+            match remote.session.mode().resolve_link(&remote.url, href) {
                 Ok(url) => {
                     remote.width = width;
                     remote.start(Action::Follow, url, None);
@@ -411,6 +523,19 @@ impl Browser {
         false
     }
 
+    fn forward_at(&mut self, width: i32) -> bool {
+        let Some(remote) = &mut self.remote else {
+            return self.go_local(true);
+        };
+        if remote.job.is_none()
+            && let Some((url, _)) = remote.future.last()
+        {
+            remote.width = width;
+            remote.start(Action::Forward, url.clone(), None);
+        }
+        false
+    }
+
     fn follow(&mut self, href: &str) -> bool {
         let path = (|| {
             if href.is_empty() || href.starts_with('/') || href.contains([':', '#', '?', '\\']) {
@@ -435,11 +560,13 @@ impl Browser {
             }
             Ok(path)
         })();
-        let result = path.and_then(|path| document(&path).map(|nodes| (path, nodes)));
+        let result = path.and_then(|path| self.in_root(&path).map(|nodes| (path, nodes)));
         match result {
             Ok((path, nodes)) => {
                 let previous = std::mem::replace(&mut self.path, path);
                 self.history.push((previous, self.scroll));
+                self.future.clear();
+                self.reset_focus();
                 self.nodes = nodes;
                 self.scroll = 0;
                 self.message = None;
@@ -453,9 +580,10 @@ impl Browser {
     }
 
     fn reload(&mut self) -> bool {
-        match document(&self.path) {
+        match self.in_root(&self.path) {
             Ok(nodes) => {
                 self.nodes = nodes;
+                self.reset_focus();
                 self.message = None;
                 true
             }
@@ -467,16 +595,32 @@ impl Browser {
     }
 
     fn back(&mut self) -> bool {
-        let Some((path, scroll)) = self.history.last() else {
+        self.go_local(false)
+    }
+
+    fn in_root(&self, path: &Path) -> Result<Vec<Node>, String> {
+        document_in_root(&self.root, path)
+    }
+
+    fn go_local(&mut self, forward: bool) -> bool {
+        let root = &self.root;
+        let (from, to) = if forward {
+            (&mut self.future, &mut self.history)
+        } else {
+            (&mut self.history, &mut self.future)
+        };
+        let Some((path, scroll)) = from.last() else {
             return false;
         };
         let scroll = *scroll;
-        match document(path) {
+        match document_in_root(root, path) {
             Ok(nodes) => {
-                let (path, _) = self.history.pop().expect("history entry");
-                self.path = path;
+                let (path, _) = from.pop().expect("history entry");
+                let previous = std::mem::replace(&mut self.path, path);
+                to.push((previous, self.scroll));
                 self.nodes = nodes;
                 self.scroll = scroll;
+                self.reset_focus();
                 self.message = None;
                 true
             }
@@ -492,8 +636,9 @@ struct Remote {
     url: reqwest::Url,
     renderer: std::sync::Arc<Renderer>,
     session: std::sync::Arc<network::Session>,
-    html: Option<String>,
+    html: Option<std::sync::Arc<RenderInput>>,
     history: Vec<(reqwest::Url, i32)>,
+    future: Vec<(reqwest::Url, i32)>,
     job: Option<Job>,
     width: i32,
 }
@@ -502,6 +647,7 @@ struct Remote {
 enum Action {
     Follow,
     Back,
+    Forward,
     Reload,
     Resume,
     Resize,
@@ -515,12 +661,17 @@ struct Job {
 
 struct Rendered {
     url: reqwest::Url,
-    html: String,
+    html: std::sync::Arc<RenderInput>,
     page: Page,
 }
 
 impl Remote {
-    fn start(&mut self, action: Action, url: reqwest::Url, html: Option<String>) {
+    fn start(
+        &mut self,
+        action: Action,
+        url: reqwest::Url,
+        html: Option<std::sync::Arc<RenderInput>>,
+    ) {
         let renderer = self.renderer.clone();
         let session = self.session.clone();
         let width = self.width;
@@ -531,7 +682,10 @@ impl Remote {
                     Some(html) => (url, html),
                     None => {
                         renderer.probe()?;
-                        session.fetch(url, matches!(action, Action::Reload))?
+                        let (url, html) = session.fetch(url, matches!(action, Action::Reload))?;
+                        let references = renderer.discover(&html)?;
+                        let fetched = subresources::fetch(&session, &url, references);
+                        (url, std::sync::Arc::new(RenderInput { html, fetched }))
                     }
                 };
                 let page = renderer.render(&html, width)?;
@@ -547,19 +701,24 @@ impl Remote {
     }
 }
 
-pub(super) fn render_worker(nodes: &[Node], width: i32) -> Result<Page, String> {
+pub(super) fn render_worker(nodes: &[Node], assets: Assets, width: i32) -> Result<Page, String> {
     let ttf = sdl2::ttf::init().map_err(|error| error.to_string())?;
     let mut fonts = Fonts {
         context: &ttf,
         path: PathBuf::from("/font.ttf"),
         loaded: HashMap::new(),
     };
-    layout_with_fonts(nodes, &mut fonts, width)
+    layout_with_fonts(nodes, assets, &mut fonts, width)
 }
 
-fn layout_with_fonts(nodes: &[Node], fonts: &mut Fonts<'_>, width: i32) -> Result<Page, String> {
+fn layout_with_fonts(
+    nodes: &[Node],
+    assets: Assets,
+    fonts: &mut Fonts<'_>,
+    width: i32,
+) -> Result<Page, String> {
     let mut error = None;
-    let page = layout(nodes, width, |word, size| {
+    let page = layout_with_assets(nodes, assets, width, |word, size| {
         match fonts.get(size).and_then(|font| {
             font.size_of(word)
                 .map(|(width, _)| width as i32)
@@ -573,6 +732,14 @@ fn layout_with_fonts(nodes: &[Node], fonts: &mut Fonts<'_>, width: i32) -> Resul
         }
     });
     error.map_or(Ok(page), Err)
+}
+
+fn document_in_root(root: &Path, path: &Path) -> Result<Vec<Node>, String> {
+    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+    if !canonical.starts_with(root) {
+        return Err("A página deve permanecer na pasta local inicial.".into());
+    }
+    document(&canonical)
 }
 
 fn document(path: &Path) -> Result<Vec<Node>, String> {
@@ -620,7 +787,7 @@ fn draw(
     canvas.set_draw_color(SdlColor::RGB(255, 255, 255));
     canvas.clear();
     canvas.set_clip_rect(Rect::new(0, BAR_HEIGHT, width, viewport));
-    paint(canvas, fonts, page, browser.scroll, viewport as i32)?;
+    paint(canvas, fonts, page, browser, viewport as i32)?;
     canvas.set_clip_rect(None);
 
     canvas.set_draw_color(SdlColor::RGB(235, 240, 246));
@@ -650,14 +817,17 @@ fn paint(
     canvas: &mut Canvas<Window>,
     fonts: &mut Fonts<'_>,
     page: &Page,
-    scroll: i32,
+    browser: &Browser,
     viewport: i32,
 ) -> Result<(), String> {
     for command in &page.commands {
         let bounds = match command {
-            Paint::Fill(bounds, _) | Paint::Text { bounds, .. } => bounds,
+            Paint::Fill(bounds, _)
+            | Paint::Text { bounds, .. }
+            | Paint::Image { bounds, .. }
+            | Paint::Control { bounds, .. } => bounds,
         };
-        let y = bounds.y - scroll;
+        let y = bounds.y - browser.scroll;
         if y >= viewport || y + bounds.height <= 0 || bounds.width == 0 {
             continue;
         }
@@ -671,6 +841,54 @@ fn paint(
                     bounds.width as u32,
                     bounds.height as u32,
                 ))?;
+            }
+            Paint::Control { control, .. } => {
+                let field = &page.controls[*control];
+                let rect = Rect::new(bounds.x, y, bounds.width as u32, bounds.height as u32);
+                canvas.set_draw_color(SdlColor::RGB(237, 242, 249));
+                canvas.fill_rect(rect)?;
+                canvas.set_draw_color(SdlColor::RGB(55, 75, 118));
+                canvas.draw_rect(rect)?;
+                let value = browser.form_values.get(control).unwrap_or(&field.value);
+                let value = if field.kind == ControlKind::Submit || value.is_empty() {
+                    &field.label
+                } else {
+                    value
+                };
+                let label: String = value
+                    .chars()
+                    .take((bounds.width / 9 - 1).max(0) as usize)
+                    .collect();
+                if !label.is_empty() {
+                    text(
+                        canvas,
+                        fonts.get(14)?,
+                        &label,
+                        Color(28, 33, 39),
+                        bounds.x + 5,
+                        y + 6,
+                    )?;
+                }
+            }
+            Paint::Image { bitmap, .. } => {
+                let bitmap = &page.images[*bitmap];
+                let creator = canvas.texture_creator();
+                let mut texture = creator
+                    .create_texture_streaming(
+                        sdl2::pixels::PixelFormatEnum::RGBA32,
+                        bitmap.width,
+                        bitmap.height,
+                    )
+                    .map_err(|error| error.to_string())?;
+                texture.set_blend_mode(sdl2::render::BlendMode::Blend);
+                texture
+                    .update(None, &bitmap.rgba, bitmap.width as usize * 4)
+                    .map_err(|error| error.to_string())?;
+                canvas.copy(
+                    &texture,
+                    None,
+                    Rect::new(bounds.x, y, bounds.width as u32, bounds.height as u32),
+                )?;
             }
             Paint::Text {
                 value,
@@ -689,6 +907,20 @@ fn paint(
                 }
             }
         }
+    }
+    if let Some(focus) = browser.focus
+        && let Some((_, bounds)) = page
+            .focus_order()
+            .into_iter()
+            .find(|(target, _)| *target == focus)
+    {
+        canvas.set_draw_color(SdlColor::RGB(26, 81, 167));
+        canvas.draw_rect(Rect::new(
+            bounds.x,
+            bounds.y - browser.scroll + BAR_HEIGHT,
+            bounds.width as u32,
+            bounds.height as u32,
+        ))?;
     }
     Ok(())
 }
@@ -724,12 +956,13 @@ fn sdl_color(Color(red, green, blue): Color) -> SdlColor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apollo_engine::layout::layout;
     use sdl2::pixels::PixelFormatEnum;
 
     #[test]
     fn remote_failure_keeps_current_page_and_allows_the_next_result() -> Result<(), String> {
-        let url = network::parse("http://127.0.0.1:8080/")?;
-        let next = network::resolve(&url, "/next")?;
+        let url = network::Mode::Loopback.parse("http://127.0.0.1:8080/")?;
+        let next = network::Mode::Loopback.resolve(&url, "/next")?;
         let mut browser = Browser::remote(
             url.clone(),
             std::sync::Arc::new(Renderer::new(&std::env::current_exe().unwrap())?),
@@ -762,7 +995,7 @@ mod tests {
         sender
             .send(Ok(Rendered {
                 url: next.clone(),
-                html,
+                html: std::sync::Arc::new(RenderInput::new(html)),
                 page: next_page,
             }))
             .unwrap();
@@ -795,7 +1028,7 @@ mod tests {
             .build()
             .map_err(|error| error.to_string())?;
         let remote = Browser::remote(
-            network::parse("http://127.0.0.1:8080/")?,
+            network::Mode::Loopback.parse("http://127.0.0.1:8080/")?,
             std::sync::Arc::new(Renderer::new(&fonts.path)?),
             std::sync::Arc::new(network::Session::new(None, 0, 0)?),
         );

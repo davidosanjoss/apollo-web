@@ -18,3 +18,11 @@ O alfa empacotado inclui testes próprios de geometria, pintura, rede e recursos
 ## Versão em desenvolvimento
 
 Em `0.1.0-alpha.2`, o motor aceita seletores descendentes, o combinador de filho direto `>` e `:first-child`. O layout de blocos inclui largura em porcentagem, altura em px, largura máxima, `box-sizing`, margens horizontais automáticas e valores de margem e padding por lado. A suíte compara a pintura de quatro pares importados do Web Platform Tests. [Proveniência e método](../engine/tests/wpt/README.md)
+
+### Recursos externos e HTML interativo
+
+Na versão em desenvolvimento, os modos em rede aceitam CSS UTF-8 em `<link rel="stylesheet">` e PNG por `<img>`. O documento conserva o texto alternativo quando uma imagem falha. A política usa MIME estrito, orçamento por documento e mesma origem. Imagens e CSS externos ficam indisponíveis no modo de arquivo local.
+
+O subconjunto de Flexbox coloca itens em linha ou coluna com `gap`. Em linhas, o motor distribui espaço por tamanhos de base e `flex-grow`, com suporte a `flex` numérico. O tamanho intrínseco do texto usa uma amostra da primeira linha. Distribuição flexível no eixo vertical, alinhamento e quebra em várias linhas pertencem a incrementos posteriores. O navegador oferece foco visível com `Tab` e `Shift+Tab` e formulários GET com campos de texto e busca. O envio acontece na mesma origem.
+
+`window-web` abre sites HTTPS públicos na porta 443, sujeito à validação da sandbox, do DNS e do TLS. Links acionados pelo usuário podem abrir outro domínio HTTPS. Redirecionamentos e recursos automáticos permanecem na mesma origem. Downloads, JavaScript e demais formatos de mídia seguem fora do escopo experimental.

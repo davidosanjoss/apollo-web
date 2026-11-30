@@ -4,7 +4,10 @@ use reqwest::{
     Url,
     blocking::Client,
     cookie::{CookieStore, Jar},
-    header::{AGE, CACHE_CONTROL, CONTENT_TYPE, HeaderMap, LOCATION, SET_COOKIE, VARY},
+    header::{
+        AGE, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, LOCATION, SET_COOKIE,
+        VARY,
+    },
     redirect::Policy,
 };
 use std::{
@@ -17,39 +20,144 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REDIRECTS: usize = 4;
 
-pub fn parse(address: &str) -> Result<Url, String> {
-    if address.len() > 8192 {
-        return Err("Endereço acima do limite de 8192 bytes.".into());
-    }
-    let mut url = Url::parse(address).map_err(|error| error.to_string())?;
-    let loopback = url
-        .host_str()
-        .and_then(|host| {
-            host.trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .ok()
-        })
-        .is_some_and(|ip| ip.is_loopback());
-    if !loopback
-        || !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err("Use HTTP ou HTTPS com um endereço IP de loopback, sem credenciais.".into());
-    }
-    url.set_fragment(None);
-    Ok(url)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Loopback,
+    Public,
 }
 
-pub fn resolve(base: &Url, target: &str) -> Result<Url, String> {
-    let next = base.join(target).map_err(|error| error.to_string())?;
-    let next = parse(next.as_str())?;
-    if next.origin() != base.origin() {
-        return Err(
-            "A navegação de teste só permite links e redirecionamentos da mesma origem.".into(),
-        );
+impl Mode {
+    pub fn parse(self, address: &str) -> Result<Url, String> {
+        if address.len() > 8192 {
+            return Err("Endereço acima do limite de 8192 bytes.".into());
+        }
+        let mut url = Url::parse(address).map_err(|error| error.to_string())?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("Endereços com credenciais não são permitidos.".into());
+        }
+        let allowed = match self {
+            Self::Loopback => {
+                matches!(url.scheme(), "http" | "https")
+                    && url
+                        .host_str()
+                        .and_then(|host| {
+                            host.trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .ok()
+                        })
+                        .is_some_and(|ip| ip.is_loopback())
+            }
+            Self::Public => {
+                url.scheme() == "https"
+                    && url.port_or_known_default() == Some(443)
+                    && url.domain().is_some_and(public_name)
+            }
+        };
+        if !allowed {
+            return Err(match self {
+                Self::Loopback => "Use HTTP ou HTTPS com um endereço IP de loopback.",
+                Self::Public => "Use HTTPS em um domínio público na porta 443.",
+            }
+            .into());
+        }
+        url.set_fragment(None);
+        Ok(url)
     }
-    Ok(next)
+
+    pub fn resolve_link(self, base: &Url, target: &str) -> Result<Url, String> {
+        if self == Self::Loopback {
+            return self.resolve(base, target);
+        }
+        let url = base.join(target).map_err(|error| error.to_string())?;
+        self.parse(url.as_str())
+    }
+
+    pub fn resolve(self, base: &Url, target: &str) -> Result<Url, String> {
+        let next = base.join(target).map_err(|error| error.to_string())?;
+        let next = self.parse(next.as_str())?;
+        if next.origin() != base.origin() {
+            return Err("Esta navegação exige a mesma origem.".into());
+        }
+        Ok(next)
+    }
+}
+
+fn public_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.split_once('.')
+        .is_some_and(|(label, _)| !label.is_empty())
+        && ![
+            ".localhost",
+            ".local",
+            ".internal",
+            ".home.arpa",
+            ".test",
+            ".invalid",
+            ".onion",
+        ]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+}
+
+struct PublicDns;
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            if !public_name(name.as_str()) {
+                return Err(std::io::Error::other("Domínio local bloqueado.").into());
+            }
+            // A trailing dot prevents the system resolver from applying search suffixes.
+            let domain = format!("{}.", name.as_str().trim_end_matches('.'));
+            let addresses = tokio::net::lookup_host((domain, 443)).await?;
+            let accepted: Vec<_> = addresses
+                .filter(|address| public_ip(address.ip()))
+                .collect();
+            if accepted.is_empty() {
+                return Err(
+                    std::io::Error::other("Domínio sem endereço público permitido.").into(),
+                );
+            }
+            let result: reqwest::dns::Addrs = Box::new(accepted.into_iter());
+            Ok(result)
+        })
+    }
+}
+
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => !matches!(
+            ip.octets(),
+            [0 | 10 | 127 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 88, 99, _]
+                | [192, 168, ..]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+        ),
+        std::net::IpAddr::V6(ip) => {
+            let [first, second, ..] = ip.segments();
+            (0x2000..=0x3fff).contains(&first)
+                && !matches!(
+                    (first, second),
+                    (0x2001, 0..=0x01ff | 0x0db8) | (0x2002 | 0x3fff, _)
+                )
+        }
+    }
+}
+
+fn attachment(headers: &HeaderMap) -> bool {
+    headers.get_all(CONTENT_DISPOSITION).iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|value| value.split(';').next())
+            .is_none_or(|value| !value.trim().eq_ignore_ascii_case("inline"))
+    })
 }
 
 #[derive(Clone)]
@@ -59,20 +167,23 @@ struct Connection {
 }
 
 impl Connection {
-    fn new() -> Result<Self, String> {
+    fn new(mode: Mode) -> Result<Self, String> {
         let cookies = Arc::new(Jar::default());
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
             .connect_timeout(TIMEOUT)
-            .cookie_provider(cookies.clone())
-            .build()
-            .map_err(|error| error.to_string())?;
+            .cookie_provider(cookies.clone());
+        if mode == Mode::Public {
+            builder = builder.dns_resolver(Arc::new(PublicDns));
+        }
+        let client = builder.build().map_err(|error| error.to_string())?;
         Ok(Self { client, cookies })
     }
 }
 
 pub struct Session {
+    mode: Mode,
     connection: RwLock<Connection>,
     cache: Option<Cache>,
     quota: Mutex<u64>,
@@ -81,9 +192,24 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
     pub fn new(cache: Option<Cache>, quota: u64, memory: u64) -> Result<Self, String> {
+        Self::with_mode(cache, quota, memory, Mode::Loopback)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn with_mode(
+        cache: Option<Cache>,
+        quota: u64,
+        memory: u64,
+        mode: Mode,
+    ) -> Result<Self, String> {
         let session = Self {
-            connection: RwLock::new(Connection::new()?),
+            mode,
+            connection: RwLock::new(Connection::new(mode)?),
             cache,
             quota: Mutex::new(quota),
             navigation: Mutex::new(()),
@@ -97,7 +223,7 @@ impl Session {
     }
 
     pub fn clear_cookies(&self) -> Result<(), String> {
-        let replacement = Connection::new()?;
+        let replacement = Connection::new(self.mode)?;
         let mut current = self.connection.write().map_err(|error| error.to_string())?;
         *current = replacement;
         Ok(())
@@ -139,6 +265,75 @@ impl Session {
             .map_err(|error| error.to_string())
     }
 
+    pub fn resource(
+        &self,
+        origin: &Url,
+        mut url: Url,
+        kind: apollo_engine::layout::assets::ResourceKind,
+        deadline: Instant,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        let _navigation = self.navigation.lock().map_err(|error| error.to_string())?;
+        let connection = self
+            .connection
+            .read()
+            .map_err(|error| error.to_string())?
+            .clone();
+        let mime = match kind {
+            apollo_engine::layout::assets::ResourceKind::Css => "text/css",
+            apollo_engine::layout::assets::ResourceKind::Png => "image/png",
+        };
+        for _ in 0..=MAX_REDIRECTS {
+            url = self.mode.resolve(origin, url.as_str())?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let response = connection
+                .client
+                .get(url.clone())
+                .timeout(remaining)
+                .send()
+                .map_err(|error| error.without_url().to_string())?;
+            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or("Location inválido.")?;
+                url = self.mode.resolve(&url, location)?;
+                continue;
+            }
+            if attachment(response.headers()) {
+                return Err("Downloads estão indisponíveis.".into());
+            }
+            let accepted = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case(mime));
+            if response.status().as_u16() != 200
+                || !accepted
+                || response
+                    .content_length()
+                    .is_some_and(|length| length > limit as u64)
+            {
+                return Err("Subrecurso recusado.".into());
+            }
+            let mut body = Vec::new();
+            response
+                .take(limit as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(|error| error.to_string())?;
+            if body.len() > limit {
+                return Err("Subrecurso acima do limite.".into());
+            }
+            return Ok(body);
+        }
+        Err("Subrecurso expirado ou com redirecionamentos demais.".into())
+    }
+
     pub fn fetch(&self, url: Url, refresh: bool) -> Result<(Url, String), String> {
         // Check the cookie jar and issue requests as one operation. A concurrent tab
         // must not turn an anonymous cacheable request into a credentialed request.
@@ -148,14 +343,14 @@ impl Session {
             .read()
             .map_err(|error| error.to_string())?
             .clone();
-        let mut url = parse(url.as_str())?;
+        let mut url = self.mode.parse(url.as_str())?;
         let start = Instant::now();
         for redirect_count in 0..=MAX_REDIRECTS {
             let remaining = TIMEOUT.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 return Err("O tempo de navegação expirou.".into());
             }
-            let anonymous = connection.cookies.cookies(&url).is_none();
+            let anonymous = url.query().is_none() && connection.cookies.cookies(&url).is_none();
             if !refresh
                 && anonymous
                 && let Ok(mut memory) = self.memory.lock()
@@ -197,7 +392,7 @@ impl Session {
                     .get(LOCATION)
                     .and_then(|header| header.to_str().ok())
                     .ok_or("Redirecionamento sem Location válido.")?;
-                url = resolve(&url, location)?;
+                url = self.mode.resolve(&url, location)?;
                 continue;
             }
             if !response.status().is_success() {
@@ -205,6 +400,9 @@ impl Session {
                     "O servidor respondeu com HTTP {}.",
                     response.status().as_u16()
                 ));
+            }
+            if attachment(response.headers()) {
+                return Err("Downloads estão indisponíveis.".into());
             }
             let is_html = response
                 .headers()
@@ -372,7 +570,9 @@ mod tests {
         responses: Vec<(&'static str, Option<&'static str>, Vec<u8>)>,
     ) -> (Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let address = Mode::Loopback
+            .parse(&format!("http://{}/", listener.local_addr().unwrap()))
+            .unwrap();
         let server = thread::spawn(move || {
             for (expected, expected_cookie, reply) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -404,6 +604,88 @@ mod tests {
 
     fn html_response(headers: &str, html: &str) -> Vec<u8> {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{html}", html.len()).into_bytes()
+    }
+
+    #[test]
+    fn public_mode_enforces_https_domain_and_filters_nonpublic_dns_addresses() {
+        let public = Mode::Public;
+        let url = public.parse("https://example.com/").unwrap();
+        for url in [
+            "http://example.com/",
+            "https://example.com:444/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://example.local/",
+            "https://alice@example.com/",
+            "file:///etc/hosts",
+        ] {
+            assert!(public.parse(url).is_err(), "{url}");
+        }
+        assert!(public.resolve(&url, "//example.net/path").is_err());
+        assert_eq!(
+            public
+                .resolve_link(&url, "//example.net/path")
+                .unwrap()
+                .domain(),
+            Some("example.net")
+        );
+        assert!(public.resolve_link(&url, "file:///etc/hosts").is_err());
+        for ip in [
+            "0.0.0.0",
+            "100.64.1.2",
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "198.18.0.1",
+            "224.0.0.1",
+            "::1",
+            "::ffff:8.8.8.8",
+            "fd00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+        ] {
+            assert!(!public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(public_ip("1.1.1.1".parse().unwrap()));
+        assert!(public_ip("2606:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn refuses_attachment_and_skips_invalid_subresources_without_losing_valid_css() {
+        use apollo_engine::layout::assets::{Resource, ResourceKind};
+        let response = |mime, body: &str| {
+            format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+        ).into_bytes()
+        };
+        let (url, server) = local_server(vec![
+            (
+                "/",
+                html_response(
+                    "Content-Disposition: attachment; filename=a.html\r\n",
+                    "download",
+                ),
+            ),
+            ("/wrong", response("text/html", "not css")),
+            ("/style", response("text/css", "p { color: red }")),
+        ]);
+        let session = Session::new(None, 0, 0).unwrap();
+        assert!(
+            session
+                .fetch(url.clone(), false)
+                .unwrap_err()
+                .contains("Downloads")
+        );
+        let references = ["/wrong", "http://127.0.0.2/elsewhere", "/style"].map(|href| Resource {
+            kind: ResourceKind::Css,
+            href: href.into(),
+        });
+        let fetched = crate::subresources::fetch(&session, &url, references.into());
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].resource.href, "/style");
+        server.join().unwrap();
     }
 
     #[test]
@@ -491,11 +773,15 @@ mod tests {
     #[test]
     fn blocks_links_and_redirects_between_origins() {
         let (url, server) = local_server(vec![("/", b"HTTP/1.1 302 Found\r\nLocation: file:///etc/hosts\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec())]);
-        assert!(resolve(&url, "http://127.0.0.2/").is_err());
-        assert!(resolve(&url, "https://127.0.0.1/").is_err());
-        assert!(resolve(&url, "http://user@127.0.0.1/").is_err());
-        assert!(parse("http://192.0.2.1/").is_err());
-        assert!(fetch(url).unwrap_err().contains("loopback"));
+        assert!(Mode::Loopback.resolve(&url, "http://127.0.0.2/").is_err());
+        assert!(Mode::Loopback.resolve(&url, "https://127.0.0.1/").is_err());
+        assert!(
+            Mode::Loopback
+                .resolve(&url, "http://user@127.0.0.1/")
+                .is_err()
+        );
+        assert!(Mode::Loopback.parse("http://192.0.2.1/").is_err());
+        assert!(fetch(url).is_err());
         server.join().unwrap();
     }
 
@@ -526,7 +812,9 @@ mod tests {
             )
             .unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = parse(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        let address = Mode::Loopback
+            .parse(&format!("https://{}/", listener.local_addr().unwrap()))
+            .unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(TIMEOUT)).unwrap();

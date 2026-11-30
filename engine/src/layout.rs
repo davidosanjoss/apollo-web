@@ -1,6 +1,13 @@
 //! The document's paint list is independent of the window and rasterizer.
 
+pub mod assets;
 mod css;
+pub mod forms;
+use forms::{Control, ControlKind, Form, MAX_CONTROLS};
+
+use assets::{Assets, Bitmap};
+#[cfg(feature = "serde")]
+use assets::{MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES};
 
 use crate::{Node, html_space};
 use css::{Display, Element, Style, Stylesheet};
@@ -24,6 +31,15 @@ pub struct Rect {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Paint {
     Fill(Rect, Color),
+    Control {
+        bounds: Rect,
+        control: usize,
+    },
+    Image {
+        bounds: Rect,
+        bitmap: usize,
+        link: Option<usize>,
+    },
     Text {
         bounds: Rect,
         value: String,
@@ -39,6 +55,15 @@ pub struct Page {
     pub commands: Vec<Paint>,
     pub height: i32,
     links: Vec<String>,
+    pub images: Vec<Bitmap>,
+    pub forms: Vec<Form>,
+    pub controls: Vec<Control>,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Focus {
+    Link(usize),
+    Control(usize),
 }
 
 impl Page {
@@ -50,17 +75,54 @@ impl Page {
             .iter()
             .map(|command| match command {
                 Paint::Text { value, .. } => value.capacity(),
-                Paint::Fill(..) => 0,
+                Paint::Fill(..) | Paint::Image { .. } | Paint::Control { .. } => 0,
             })
             .sum();
         let links = self.links.capacity() * size_of::<String>()
             + self.links.iter().map(String::capacity).sum::<usize>();
-        (commands + text_bytes + links) as u64
+        let images = self
+            .images
+            .iter()
+            .map(|bitmap| bitmap.rgba.capacity())
+            .sum::<usize>();
+        let forms = self
+            .forms
+            .iter()
+            .map(|form| form.action.capacity())
+            .sum::<usize>();
+        let controls = self
+            .controls
+            .iter()
+            .map(|control| {
+                control.name.capacity() + control.value.capacity() + control.label.capacity()
+            })
+            .sum::<usize>();
+        (commands + text_bytes + links + images + forms + controls) as u64
     }
 
     #[cfg(feature = "serde")]
     pub fn validate(&self) -> bool {
         (0..=MAX_LAYOUT_EXTENT).contains(&self.height)
+            && self.forms.len() <= MAX_CONTROLS
+            && self.forms.iter().all(|form| form.action.len() <= 8192)
+            && self.controls.len() <= MAX_CONTROLS
+            && self.controls.iter().all(|control| {
+                control.form < self.forms.len()
+                    && [&control.name, &control.label, &control.value]
+                        .into_iter()
+                        .all(|value| {
+                            value.chars().count() <= forms::MAX_FORM_TEXT
+                                && !value.chars().any(char::is_control)
+                        })
+            })
+            && self.images.len() <= MAX_RESOURCES
+            && self.images.iter().all(Bitmap::valid)
+            && self
+                .images
+                .iter()
+                .map(|bitmap| bitmap.rgba.len())
+                .sum::<usize>()
+                <= MAX_TOTAL_IMAGE_BYTES
             && self
                 .links
                 .iter()
@@ -68,6 +130,25 @@ impl Page {
             && self.commands.iter().all(|command| {
                 let bounds = match command {
                     Paint::Fill(bounds, _) => bounds,
+                    Paint::Control { bounds, control } => {
+                        if *control >= self.controls.len() {
+                            return false;
+                        }
+                        bounds
+                    }
+
+                    Paint::Image {
+                        bounds,
+                        bitmap,
+                        link,
+                    } => {
+                        if *bitmap >= self.images.len()
+                            || link.is_some_and(|index| index >= self.links.len())
+                        {
+                            return false;
+                        }
+                        bounds
+                    }
                     Paint::Text {
                         bounds,
                         size,
@@ -91,10 +172,40 @@ impl Page {
             })
     }
 
+    pub fn link(&self, index: usize) -> Option<&str> {
+        self.links.get(index).map(String::as_str)
+    }
+
+    pub fn focus_at(&self, x: i32, y: i32) -> Option<Focus> {
+        self.commands
+            .iter()
+            .rev()
+            .filter_map(focus_target)
+            .find_map(|(focus, bounds)| {
+                (x >= bounds.x
+                    && x < bounds.x + bounds.width
+                    && y >= bounds.y
+                    && y < bounds.y + bounds.height)
+                    .then_some(focus)
+            })
+    }
+
+    pub fn focus_order(&self) -> Vec<(Focus, Rect)> {
+        let mut seen = std::collections::HashSet::new();
+        self.commands
+            .iter()
+            .filter_map(focus_target)
+            .filter(|(focus, bounds)| bounds.width > 0 && bounds.height > 0 && seen.insert(*focus))
+            .collect()
+    }
+
     pub fn link_at(&self, x: i32, y: i32) -> Option<&str> {
         self.commands.iter().rev().find_map(|command| {
-            let Paint::Text { bounds, link, .. } = command else {
-                return None;
+            let (bounds, link) = match command {
+                Paint::Text { bounds, link, .. } | Paint::Image { bounds, link, .. } => {
+                    (bounds, link)
+                }
+                Paint::Fill(..) | Paint::Control { .. } => return None,
             };
             (x >= bounds.x
                 && x < bounds.x + bounds.width
@@ -106,17 +217,48 @@ impl Page {
     }
 }
 
+fn focus_target(command: &Paint) -> Option<(Focus, Rect)> {
+    match command {
+        Paint::Text {
+            bounds,
+            link: Some(link),
+            ..
+        }
+        | Paint::Image {
+            bounds,
+            link: Some(link),
+            ..
+        } => Some((Focus::Link(*link), *bounds)),
+        Paint::Control { bounds, control } => Some((Focus::Control(*control), *bounds)),
+        _ => None,
+    }
+}
+
 pub fn layout(nodes: &[Node], width: i32, measure: impl FnMut(&str, u16) -> i32) -> Page {
-    let sheet = Stylesheet::from_document(nodes);
+    layout_with_assets(nodes, Assets::default(), width, measure)
+}
+
+pub fn layout_with_assets(
+    nodes: &[Node],
+    assets: Assets,
+    width: i32,
+    measure: impl FnMut(&str, u16) -> i32,
+) -> Page {
+    let sheet = Stylesheet::from_document(nodes, &assets.styles);
     let mut state = Layout {
         page: Page {
             commands: Vec::new(),
             height: 0,
             links: Vec::new(),
+            images: assets.images,
+            forms: Vec::new(),
+            controls: Vec::new(),
         },
         sheet: &sheet,
+        image_keys: &assets.image_keys,
         measure,
         y: 0,
+        form: None,
         ancestors: Vec::new(),
     };
     let mut line = Line::new(0, width.clamp(1, 8192));
@@ -124,7 +266,10 @@ pub fn layout(nodes: &[Node], width: i32, measure: impl FnMut(&str, u16) -> i32)
     state.finish_line(&mut line);
     state.page.height = state.page.commands.iter().fold(state.y, |height, command| {
         let bounds = match command {
-            Paint::Fill(bounds, _) | Paint::Text { bounds, .. } => bounds,
+            Paint::Fill(bounds, _)
+            | Paint::Text { bounds, .. }
+            | Paint::Image { bounds, .. }
+            | Paint::Control { bounds, .. } => bounds,
         };
         height.max((bounds.y + bounds.height).min(MAX_LAYOUT_EXTENT))
     });
@@ -154,8 +299,10 @@ impl Line {
 struct Layout<'a, 'nodes, F> {
     page: Page,
     sheet: &'a Stylesheet,
+    image_keys: &'a std::collections::HashMap<String, usize>,
     measure: F,
     y: i32,
+    form: Option<usize>,
     ancestors: Vec<Element<'nodes>>,
 }
 
@@ -172,7 +319,18 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
         link: Option<usize>,
         line: &mut Line,
     ) {
-        let mut first_child = true;
+        self.items(nodes, inherited, link, line, true, false);
+    }
+
+    fn items(
+        &mut self,
+        nodes: &'nodes [Node],
+        inherited: Style,
+        link: Option<usize>,
+        line: &mut Line,
+        mut first_child: bool,
+        row_item: bool,
+    ) {
         for node in nodes {
             match node {
                 Node::Text(text) => self.text(text, inherited, link, line),
@@ -193,7 +351,7 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
                     ) {
                         continue;
                     }
-                    let style = self.sheet.style(element, &self.ancestors, inherited);
+                    let mut style = self.sheet.style(element, &self.ancestors, inherited);
                     if style.display == Display::None {
                         continue;
                     }
@@ -213,13 +371,57 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
                         link
                     };
 
+                    if name == "img" {
+                        if let Some(bitmap) = css::attr(attrs, "src")
+                            .and_then(|src| self.image_keys.get(src))
+                            .copied()
+                            && bitmap < self.page.images.len()
+                        {
+                            self.image(bitmap, style, link, line);
+                        } else if let Some(alt) = css::attr(attrs, "alt") {
+                            self.text(alt, style, link, line);
+                        }
+                        continue;
+                    }
+
+                    if let Some(form) = self.form
+                        && matches!(name.as_str(), "input" | "button")
+                        && self.page.controls.len() < MAX_CONTROLS
+                        && let Some(control) = Control::from_node(form, name, attrs, children)
+                    {
+                        self.control(control, line);
+                        continue;
+                    }
+                    let previous_form = self.form;
+                    if name == "form" {
+                        self.form = None;
+                        let action = css::attr(attrs, "action").unwrap_or_default();
+                        if self.page.forms.len() < MAX_CONTROLS
+                            && action.len() <= 8192
+                            && css::attr(attrs, "method")
+                                .is_none_or(|method| method.eq_ignore_ascii_case("get"))
+                        {
+                            self.form = Some(self.page.forms.len());
+                            self.page.forms.push(Form {
+                                action: action.to_owned(),
+                            });
+                        }
+                    }
+                    if row_item {
+                        if style.display == Display::Inline {
+                            style.display = Display::Block;
+                        }
+                        style.width = None;
+                        style.max_width = None;
+                    }
                     self.ancestors.push(element);
-                    if style.display == Display::Block {
+                    if matches!(style.display, Display::Block | Display::Flex) {
                         self.block(children, style, link, line);
                     } else {
                         self.nodes(children, style, link, line);
                     }
                     self.ancestors.pop();
+                    self.form = previous_form;
                 }
             }
         }
@@ -272,8 +474,12 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
         let content_left = x + pad_left;
         let mut inner = Line::new(content_left, (x + width - pad_right).max(content_left));
         self.advance(pad_top);
-        self.nodes(nodes, style, link, &mut inner);
-        self.finish_line(&mut inner);
+        if style.display == Display::Flex {
+            self.flex(nodes, style, link, &mut inner);
+        } else {
+            self.nodes(nodes, style, link, &mut inner);
+            self.finish_line(&mut inner);
+        }
 
         let padding = pad_top + pad_bottom;
         let height = match style.height {
@@ -288,6 +494,197 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
             self.page.commands[index] = Paint::Fill(bounds, color);
         }
         self.advance(bottom.unwrap_or(0));
+    }
+
+    fn flex(&mut self, nodes: &'nodes [Node], style: Style, link: Option<usize>, line: &mut Line) {
+        let mut first_child = true;
+        let mut items = Vec::new();
+        let available = (line.right - line.left).max(0);
+        for node in nodes {
+            let (item_style, first) = match node {
+                Node::Text(text) if text.trim_matches(html_space).is_empty() => continue,
+                Node::Element { name, attrs, .. } => {
+                    let element = Element {
+                        name,
+                        attrs,
+                        first_child,
+                    };
+                    first_child = false;
+                    let item_style = self.sheet.style(element, &self.ancestors, style);
+                    if matches!(
+                        name.as_str(),
+                        "head" | "style" | "script" | "template" | "title"
+                    ) || item_style.display == Display::None
+                    {
+                        continue;
+                    }
+                    (item_style, element.first_child)
+                }
+                Node::Text(_) => (
+                    Style {
+                        size: style.size,
+                        ..Style::default()
+                    },
+                    first_child,
+                ),
+            };
+            let basis = if style.flex_column {
+                0
+            } else {
+                self.flex_basis(node, item_style, available)
+            };
+            items.push((node, first, basis, item_style.flex_grow));
+        }
+        let count = items.len() as i32;
+        if count == 0 {
+            return;
+        }
+        let top = self.y;
+        let mut bottom = top;
+        let gap = if style.flex_column || count == 1 {
+            style.gap
+        } else {
+            style.gap.min(available / (count - 1))
+        };
+        let fits = i64::from((available - gap * (count - 1)).max(0));
+        let total = items.iter().map(|item| i64::from(item.2)).sum::<i64>();
+        let growth = items.iter().map(|item| i64::from(item.3)).sum::<i64>();
+        let mut basis_used = 0i64;
+        let mut growth_used = 0i64;
+        let offset = |basis: i64, assigned: i64| -> i32 {
+            if total > fits {
+                (basis * fits / total) as i32
+            } else if growth > 0 {
+                (basis + (fits - total) * assigned / growth) as i32
+            } else {
+                basis as i32
+            }
+        };
+        for (index, (node, first_child, basis, grow)) in items.into_iter().enumerate() {
+            let mut item = if style.flex_column {
+                if index != 0 {
+                    self.advance(gap);
+                }
+                Line::new(line.left, line.right)
+            } else {
+                self.y = top;
+                let start = line.left + gap * index as i32;
+                let left = start + offset(basis_used, growth_used);
+                basis_used += i64::from(basis);
+                growth_used += i64::from(grow);
+                Line::new(left, start + offset(basis_used, growth_used))
+            };
+            self.items(
+                std::slice::from_ref(node),
+                style,
+                link,
+                &mut item,
+                first_child,
+                !style.flex_column,
+            );
+            self.finish_line(&mut item);
+            bottom = bottom.max(self.y);
+        }
+        self.y = bottom;
+    }
+
+    fn flex_basis(&mut self, node: &Node, style: Style, available: i32) -> i32 {
+        let padding = style.padding[1] + style.padding[3];
+        let outer = |size: i32| {
+            if style.border_box {
+                size.max(padding)
+            } else {
+                size + padding
+            }
+        };
+        let mut width = if style.zero_basis {
+            padding
+        } else if let Some(width) = style.width {
+            outer(width.resolve(available))
+        } else if let Node::Element { name, attrs, .. } = node
+            && name == "img"
+            && let Some(index) = css::attr(attrs, "src").and_then(|src| self.image_keys.get(src))
+            && let Some(bitmap) = self.page.images.get(*index)
+        {
+            bitmap.width as i32 + padding
+        } else {
+            let contents = crate::render_text(std::slice::from_ref(node));
+            let sample: String = contents
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(256)
+                .collect();
+            if sample.is_empty() {
+                padding
+            } else {
+                (self.measure)(&sample, style.size).clamp(0, 8192) + padding
+            }
+        };
+        if let Some(max) = style.max_width {
+            width = width.min(outer(max.resolve(available)));
+        }
+        width + style.margin[1].unwrap_or(0) + style.margin[3].unwrap_or(0)
+    }
+
+    fn control(&mut self, control: Control, line: &mut Line) {
+        let width = (if control.kind == ControlKind::Text {
+            240
+        } else {
+            104
+        })
+        .min((line.right - line.left).max(1));
+        if line.x > line.left && width + 8 > line.right - line.x {
+            self.finish_line(line);
+        }
+        let x = (line.x + if line.x > line.left { 8 } else { 0 }).min(line.right);
+        let bounds = Rect {
+            x,
+            y: self.y,
+            width,
+            height: 30,
+        };
+        let index = self.page.controls.len();
+        self.page.controls.push(control);
+        self.page.commands.push(Paint::Control {
+            bounds,
+            control: index,
+        });
+        line.x = (x + width).min(line.right);
+        line.height = line.height.max(bounds.height);
+        line.pending_space = false;
+    }
+
+    fn image(&mut self, index: usize, style: Style, link: Option<usize>, line: &mut Line) {
+        let bitmap = &self.page.images[index];
+        let available = (line.right - line.left).max(1);
+        let width = style
+            .width
+            .map_or(bitmap.width as i32, |width| width.resolve(available))
+            .min(available);
+        let height = style
+            .height
+            .unwrap_or((bitmap.height as i32 * width / bitmap.width as i32).max(1));
+        if style.display == Display::Block || line.x > line.left && width > line.right - line.x {
+            self.finish_line(line);
+        }
+        self.page.commands.push(Paint::Image {
+            bounds: Rect {
+                x: line.x,
+                y: self.y,
+                width,
+                height,
+            },
+            bitmap: index,
+            link,
+        });
+        line.x = (line.x + width).min(line.right);
+        line.height = line.height.max(height);
+        line.pending_space = false;
+        if style.display == Display::Block {
+            self.finish_line(line);
+        }
     }
 
     fn text(&mut self, mut text: &str, style: Style, link: Option<usize>, line: &mut Line) {
@@ -362,6 +759,85 @@ mod tests {
     }
 
     #[test]
+    fn external_styles_preserve_document_order_and_missing_images_show_alt_text() {
+        let nodes = crate::parse("<style>p{color:red}</style><link rel=stylesheet href=style.css><p>texto</p><img src=pixel.png><img src=absent.png alt=ausente>").unwrap();
+        let mut assets = Assets::default();
+        assets
+            .styles
+            .insert("style.css".into(), "p{color:green}".into());
+        assets.images.push(Bitmap {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 255, 255],
+        });
+        assets.image_keys.insert("pixel.png".into(), 0);
+        let page = layout_with_assets(&nodes, assets, 300, |word, _| word.len() as i32 * 5);
+        assert!(matches!(
+            page.commands[0],
+            Paint::Text {
+                color: Color(0, 128, 0),
+                ..
+            }
+        ));
+        assert!(matches!(page.commands[1], Paint::Image { bitmap: 0, .. }));
+        assert!(matches!(&page.commands[2], Paint::Text { value, .. } if value == "ausente"));
+    }
+
+    #[test]
+    fn flex_rows_and_columns_place_children_with_a_gap() {
+        for (direction, expected) in [("row", (52, 0)), ("column", (0, 29))] {
+            let page = page(
+                &format!(
+                    "<div style='display:flex;gap:5px;flex-direction:{direction}'><span style='flex:1'>a</span><span style='flex:1'>b</span></div>"
+                ),
+                100,
+            );
+            assert!(
+                matches!(page.commands[1], Paint::Text { bounds, .. } if (bounds.x, bounds.y) == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn flex_grow_leaves_fixed_items_at_their_basis() {
+        let page = page(
+            "<div style='display:flex;gap:10px'><div style='width:20px'>a</div><div style='flex:1;background-color:red'>b</div><div style='flex:2;background-color:blue'>c</div></div>",
+            100,
+        );
+        let widths: Vec<_> = page
+            .commands
+            .iter()
+            .filter_map(|command| {
+                if let Paint::Fill(bounds, _) = command {
+                    Some((bounds.x, bounds.width))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(widths, [(30, 20), (60, 40)]);
+    }
+
+    #[test]
+    fn keyboard_focus_visits_a_link_once_and_supports_get_form_controls() {
+        let page = page(
+            "<a href='/next'>More words</a><form action='/search'><input name=q><input type=password name=secret><button>Search</button></form><form method=post><input name=excluded></form>",
+            500,
+        );
+        assert_eq!(page.forms.len(), 1);
+        assert_eq!(page.controls.len(), 2);
+        assert_eq!(page.controls[0].name, "q");
+        assert_eq!(page.controls[1].kind, ControlKind::Submit);
+        assert_eq!(
+            page.focus_order()
+                .into_iter()
+                .map(|(focus, _)| focus)
+                .collect::<Vec<_>>(),
+            [Focus::Link(0), Focus::Control(0), Focus::Control(1)]
+        );
+    }
+
+    #[test]
     fn applies_specificity_source_order_inline_styles_and_inheritance() {
         let page = page(
             "<style>
@@ -384,7 +860,7 @@ mod tests {
                 Paint::Text {
                     value, color, size, ..
                 } => Some((value.as_str(), *color, *size)),
-                Paint::Fill(..) => None,
+                Paint::Fill(..) | Paint::Image { .. } | Paint::Control { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -418,7 +894,7 @@ mod tests {
             .iter()
             .filter_map(|command| match command {
                 Paint::Text { value, color, .. } => Some((value.as_str(), *color)),
-                Paint::Fill(..) => None,
+                Paint::Fill(..) | Paint::Image { .. } | Paint::Control { .. } => None,
             })
             .collect();
         assert_eq!(

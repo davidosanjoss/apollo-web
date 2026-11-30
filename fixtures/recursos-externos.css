@@ -1,0 +1,4 @@
+body { background-color: #eef3f8; }
+h1 { color: #193f64; }
+.cards { display: flex; gap: 24px; margin: 8px; }
+.cards div { flex: 1; background-color: white; padding: 12px; }

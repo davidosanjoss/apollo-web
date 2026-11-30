@@ -52,7 +52,7 @@ Abra a página e siga o link na janela:
 cargo run --locked -p apollo-cli --features desktop -- window-url http://127.0.0.1:8765/pagina-estilizada.html
 ```
 
-O Apollo busca apenas o documento HTML solicitado, com corpo UTF-8 de até 1 MiB, até quatro redirecionamentos e prazo de quatro segundos por navegação. Links e redirecionamentos devem manter esquema, IP e porta. O cliente usa `reqwest` com rustls e as raízes públicas fornecidas pela biblioteca. Certificados não confiáveis são rejeitados e proxies do ambiente ficam desativados. O modo de teste busca o HTML sob demanda e opera sem telemetria. [Documentação do cliente HTTP](https://docs.rs/reqwest/0.12.28/reqwest/blocking/struct.ClientBuilder.html)
+O Apollo busca o documento HTML solicitado, com corpo UTF-8 de até 1 MiB, até quatro redirecionamentos e prazo de quatro segundos por navegação. No modo de loopback, links e redirecionamentos devem manter esquema, IP e porta. O cliente usa `reqwest` com rustls e as raízes públicas fornecidas pela biblioteca. Certificados não confiáveis são rejeitados e proxies do ambiente ficam desativados. O modo de teste busca o HTML sob demanda e opera sem telemetria. [Documentação do cliente HTTP](https://docs.rs/reqwest/0.12.28/reqwest/blocking/struct.ClientBuilder.html)
 
 ### Isolamento experimental
 
@@ -60,7 +60,27 @@ Antes de buscar o documento, o navegador verifica se o renderizador isolado cons
 
 O processo principal valida o tamanho, a versão e os campos da resposta. O renderizador tem prazo de três segundos, dois segundos de CPU, 512 MiB de espaço de endereçamento virtual por processo e resposta de até 16 MiB. A interface continua processando eventos durante a busca e conserva a última página desenhada se a busca ou a renderização falhar. Use F5 para recarregar ou siga de novo o link. O modo `window` de arquivos locais continua usando o motor no processo principal.
 
-Na versão de desenvolvimento, use `Ctrl+L` no modo `window-url` para digitar outro endereço de loopback e `Enter` para abrir. `Esc` cancela a edição. O alfa usa navegação em loopback. A ampliação para a Web pública depende da validação da política de isolamento e dos limites nas plataformas alvo.
+Na versão de desenvolvimento, use `Ctrl+L` no modo `window-url` para digitar outro endereço de loopback e `Enter` para abrir. `Esc` cancela a edição. A pré-release `0.1.0-alpha.1` usa navegação em loopback. O modo experimental HTTPS público está na branch de desenvolvimento.
+
+## Recursos externos e navegação experimental
+
+Com o servidor Python de exemplo ativo, abra esta página para testar CSS externo, PNG, Flexbox e um formulário:
+
+```sh
+cargo run --locked -p apollo-cli --features desktop -- window-url http://127.0.0.1:8765/recursos-externos.html
+```
+
+Use `Tab` e `Shift+Tab` para mover o foco, `Enter` para ativar o controle selecionado, `Backspace` para voltar e `Alt+→` para avançar. No campo do formulário, escreva o valor e confirme com `Enter`. Depois selecione **Enviar** e pressione `Enter` novamente.
+
+O navegador aceita até 12 referências por documento, com 128 KiB por CSS, 256 KiB por PNG comprimido e 768 KiB no total. A busca dos recursos compartilha um prazo de quatro segundos. O renderizador decodifica as imagens com limite de 256 mil pixels por imagem e 2 MiB no total em RGBA. A página usa o texto alternativo se uma imagem estiver ausente ou for recusada.
+
+Para experimentar a Web pública, use o modo separado:
+
+```sh
+cargo run --locked -p apollo-cli --features desktop -- window-web https://example.com/
+```
+
+O diagnóstico da sandbox precisa passar antes de abrir a janela pública e verifica também a decodificação PNG no processo isolado. O modo usa HTTPS na porta 443, sem proxy, e recusa nomes locais ou endereços privados e especiais retornados pelo DNS. Links acionados pelo usuário podem abrir outro domínio HTTPS. Recursos, formulários e redirecionamentos mantêm a origem. Os caches do modo público usam um diretório separado dos caches de loopback. [Política de segurança](SECURITY.md)
 
 ## Workspaces e limites de recursos
 
@@ -107,6 +127,6 @@ cargo test --locked --workspace --all-features
 
 A versão em desenvolvimento `0.1.0-alpha.2` inclui quatro pares de referência importados de uma [revisão fixa do Web Platform Tests](engine/tests/wpt/README.md). Cada par compara as listas de pintura com a mesma métrica de texto e largura de janela.
 
-Os testes unitários verificam atributos, entidades, Unicode, recuperação da árvore e limites de entrada. O teste da CLI roda a mesma página nos três modos e compara a saída textual esperada. Com o recurso `desktop`, a suíte também verifica geometria, cores rasterizadas em pixels selecionados e navegação entre as duas páginas locais. A suíte de rede usa servidores loopback e cobre redirecionamentos, limite de resposta, rejeição de certificado e recuperação de falha no transporte do IPC. Os testes de recursos cobrem separação e limpeza de cookies, cache por workspace, redução de cota entre instâncias e descarte e retomada de abas sob pressão.
+Os testes unitários verificam atributos, entidades, Unicode, recuperação da árvore e limites de entrada. O teste da CLI roda a mesma página nos três modos e compara a saída textual esperada. Com o recurso `desktop`, a suíte também verifica geometria, cores rasterizadas em pixels selecionados e navegação entre as duas páginas locais. A suíte de rede usa servidores loopback e cobre redirecionamentos, limite de resposta, rejeição de certificado e recuperação de falha no transporte do IPC. A suíte também cobre MIME de subrecursos, recusa de anexos, limites do decodificador PNG, política DNS e foco de formulários. Os testes de recursos cobrem separação e limpeza de cookies, cache por workspace, redução de cota entre instâncias e descarte e retomada de abas sob pressão.
 
 Licença [GPL-3.0-or-later](LICENSE).

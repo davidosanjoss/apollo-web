@@ -6,7 +6,7 @@ pub(super) use selector::Element;
 use selector::Selector;
 
 const MAX_RULES: usize = 256;
-const PROPERTY_COUNT: usize = 16;
+const PROPERTY_COUNT: usize = 20;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -51,6 +51,7 @@ pub(super) enum Display {
     None,
     Inline,
     Block,
+    Flex,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +66,10 @@ pub(super) struct Style {
     pub(super) max_width: Option<Width>,
     pub(super) height: Option<i32>,
     pub(super) border_box: bool,
+    pub(super) flex_column: bool,
+    pub(super) gap: i32,
+    pub(super) flex_grow: i32,
+    pub(super) zero_basis: bool,
 }
 
 impl Default for Style {
@@ -80,6 +85,10 @@ impl Default for Style {
             max_width: None,
             height: None,
             border_box: false,
+            flex_column: false,
+            gap: 0,
+            flex_grow: 0,
+            zero_basis: false,
         }
     }
 }
@@ -96,6 +105,10 @@ enum Property {
     MaxWidth(Option<Width>),
     Height(Option<i32>),
     BoxSizing(bool),
+    FlexColumn(bool),
+    Gap(i32),
+    FlexGrow(i32),
+    ZeroBasis(bool),
 }
 
 impl Property {
@@ -111,6 +124,10 @@ impl Property {
             Self::MaxWidth(_) => 13,
             Self::Height(_) => 14,
             Self::BoxSizing(_) => 15,
+            Self::FlexColumn(_) => 16,
+            Self::Gap(_) => 17,
+            Self::FlexGrow(_) => 18,
+            Self::ZeroBasis(_) => 19,
         }
     }
 
@@ -126,6 +143,10 @@ impl Property {
             Self::MaxWidth(value) => style.max_width = value,
             Self::Height(value) => style.height = value,
             Self::BoxSizing(value) => style.border_box = value,
+            Self::FlexColumn(value) => style.flex_column = value,
+            Self::Gap(value) => style.gap = value,
+            Self::FlexGrow(value) => style.flex_grow = value,
+            Self::ZeroBasis(value) => style.zero_basis = value,
         }
     }
 }
@@ -148,16 +169,24 @@ pub(super) struct Stylesheet {
 }
 
 impl Stylesheet {
-    pub(super) fn from_document(nodes: &[Node]) -> Self {
+    pub(super) fn from_document(
+        nodes: &[Node],
+        external: &std::collections::HashMap<String, String>,
+    ) -> Self {
         let mut sheet = Self::default();
-        sheet.collect(nodes);
+        sheet.collect(nodes, external);
         sheet.rules.sort_by_key(|rule| rule.selector.specificity());
         sheet
     }
 
-    fn collect(&mut self, nodes: &[Node]) {
+    fn collect(&mut self, nodes: &[Node], external: &std::collections::HashMap<String, String>) {
         for node in nodes {
-            if let Node::Element { name, children, .. } = node {
+            if let Node::Element {
+                name,
+                children,
+                attrs,
+            } = node
+            {
                 match name.as_str() {
                     "style" => {
                         for child in children {
@@ -166,8 +195,13 @@ impl Stylesheet {
                             }
                         }
                     }
+                    "link" if super::assets::stylesheet(attrs) => {
+                        if let Some(css) = attr(attrs, "href").and_then(|href| external.get(href)) {
+                            self.add(css);
+                        }
+                    }
                     "template" | "script" => {}
-                    _ => self.collect(children),
+                    _ => self.collect(children, external),
                 }
             }
         }
@@ -273,12 +307,26 @@ fn declaration(name: &str, value: &str) -> Option<[Option<Property>; 4]> {
             "block" => Display::Block,
             "inline" => Display::Inline,
             "none" => Display::None,
+            "flex" => Display::Flex,
             _ => return None,
         }),
         "color" => Property::Color(color(value)?),
         "background-color" if value == "transparent" => Property::Background(None),
         "background-color" => Property::Background(Some(color(value)?)),
         "font-size" => Property::Size(pixels(value, 8, 96)? as u16),
+        "flex" => {
+            let grow = growth(value)?;
+            return Some([
+                Some(Property::FlexGrow(grow)),
+                Some(Property::ZeroBasis(true)),
+                None,
+                None,
+            ]);
+        }
+        "flex-grow" => Property::FlexGrow(growth(value)?),
+        "gap" => Property::Gap(pixels(value, 0, 256)?),
+        "flex-direction" if value == "row" => Property::FlexColumn(false),
+        "flex-direction" if value == "column" => Property::FlexColumn(true),
         "width" if value == "auto" => Property::Width(None),
         "width" => Property::Width(Some(width(value)?)),
         "max-width" if value == "none" => Property::MaxWidth(None),
@@ -334,6 +382,11 @@ fn margin(value: &str) -> Option<Option<i32>> {
     } else {
         pixels(value, 0, 256).map(Some)
     }
+}
+
+fn growth(value: &str) -> Option<i32> {
+    let value = value.parse().ok()?;
+    (0..=64).contains(&value).then_some(value)
 }
 
 fn width(value: &str) -> Option<Width> {

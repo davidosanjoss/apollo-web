@@ -12,9 +12,11 @@ mod network;
 #[cfg(feature = "desktop")]
 mod resources;
 #[cfg(feature = "desktop")]
+mod subresources;
+#[cfg(feature = "desktop")]
 mod worker;
 
-const HELP: &str = "Uso: apollo <tokens|tree|text|window|window-url> <arquivo.html>
+const HELP: &str = "Uso: apollo <tokens|tree|text|window|window-url|window-web> <arquivo.html>
 Os modos gráficos exigem --features desktop. Diagnóstico: apollo check-sandbox.";
 
 fn main() -> ExitCode {
@@ -52,12 +54,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return worker::audit_child(path.to_str().ok_or(HELP)?).map_err(Into::into);
     }
     #[cfg(feature = "desktop")]
+    if mode == "--discover-worker" {
+        return worker::discover_child().map_err(Into::into);
+    }
+    #[cfg(feature = "desktop")]
     if mode == "--render-worker" {
         return worker::run(path.to_str().ok_or(HELP)?).map_err(Into::into);
     }
-    if mode == "window-url" {
+    if matches!(mode, "window-url" | "window-web") {
         #[cfg(feature = "desktop")]
-        return desktop::run_url(path.to_str().ok_or(HELP)?).map_err(Into::into);
+        return desktop::run_url(
+            path.to_str().ok_or(HELP)?,
+            if mode == "window-web" {
+                network::Mode::Public
+            } else {
+                network::Mode::Loopback
+            },
+        )
+        .map_err(Into::into);
         #[cfg(not(feature = "desktop"))]
         return Err("Compile com --features desktop para abrir a janela.".into());
     }

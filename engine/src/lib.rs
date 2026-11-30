@@ -288,6 +288,7 @@ fn is_block(name: &str) -> bool {
             | "blockquote"
             | "div"
             | "footer"
+            | "form"
             | "h1"
             | "h2"
             | "h3"

@@ -2,11 +2,11 @@
 
 ## Versões e escopo
 
-A versão de referência é a `0.1.0-alpha.1`. O modo em rede aceita exclusivamente HTTP e HTTPS com IP de loopback. Links e redirecionamentos permanecem na mesma origem. Arquivos abertos pelo modo `window` são tratados no processo principal e fazem parte do fluxo de desenvolvimento com arquivos locais de confiança.
+A pré-release `0.1.0-alpha.1` aceita HTTP e HTTPS em loopback. A versão de desenvolvimento oferece `window-web` como modo experimental HTTPS público. A navegação automática conserva a origem e a conexão usa apenas endereços públicos retornados pelo resolvedor. Arquivos abertos pelo modo `window` são tratados no processo principal e fazem parte do fluxo de desenvolvimento com arquivos locais de confiança.
 
-O processo principal verifica se o renderizador isolado inicia antes de buscar um documento. O renderizador tem rede isolada, montagens somente de leitura, ambiente limpo e limites de execução. O processo principal valida as mensagens IPC recebidas. O comando `apollo check-sandbox` verifica a renderização, o transporte e a ausência de acesso a um arquivo privado e a um serviço de loopback do processo principal.
+O processo principal verifica se o renderizador isolado inicia antes de buscar um documento. O renderizador tem rede isolada, montagens somente de leitura, ambiente limpo e limites de execução. O processo principal valida as mensagens IPC recebidas. O comando `apollo check-sandbox` verifica a decodificação PNG, a renderização, o transporte e a ausência de acesso a um arquivo privado e a um serviço de loopback do processo principal.
 
-Os testes de sandbox verificam essa política nas plataformas registradas no [roteiro do alfa](docs/alfa-linux.md). Eles cobrem as propriedades verificadas pelo diagnóstico. O acesso à Web pública permanece fora do alfa enquanto a política e a compatibilidade do isolamento estiverem em validação.
+Os testes de sandbox verificam essa política nas plataformas registradas no [roteiro do alfa](docs/alfa-linux.md). Eles cobrem as propriedades verificadas pelo diagnóstico. O modo `window-web` exige que o diagnóstico passe antes da primeira busca. URLs `file:`, protocolos externos, credenciais embutidas e downloads ficam bloqueados no modo em rede. O navegador examina os endereços DNS antes da conexão, desativa proxies e valida o certificado TLS. Downloads e execução de JavaScript ficam fora do modo experimental. [Reservas IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry) · [Reservas IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry)
 
 ## Relatar uma falha
 

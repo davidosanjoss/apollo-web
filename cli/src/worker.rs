@@ -1,6 +1,13 @@
 //! One request per process. The renderer gets HTML on stdin and emits a typed paint list.
 
-use apollo_engine::{MAX_INPUT_BYTES, layout::Page};
+use crate::subresources::{self, Fetched, RenderInput};
+use apollo_engine::{
+    MAX_INPUT_BYTES,
+    layout::{
+        Page,
+        assets::{self, MAX_RESOURCES, Resource},
+    },
+};
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -28,11 +35,30 @@ impl Renderer {
     }
 
     pub fn probe(&self) -> Result<(), String> {
-        self.render("<p>Apollo</p>", 160).map(|_| ())
+        self.render(&RenderInput::new("<p>Apollo</p>".into()), 160)
+            .map(|_| ())
     }
 
     pub fn audit(&self) -> Result<(), String> {
-        self.probe()?;
+        let input = RenderInput {
+            html: "<img src='audit.png'>".into(),
+            fetched: vec![Fetched {
+                resource: Resource {
+                    kind: assets::ResourceKind::Png,
+                    href: "audit.png".into(),
+                },
+                body: include_bytes!("../../fixtures/amostra.png").to_vec(),
+            }],
+        };
+        let page = self.render(&input, 160)?;
+        if page.images.len() != 1
+            || !matches!(
+                page.commands.first(),
+                Some(apollo_engine::layout::Paint::Image { bitmap: 0, .. })
+            )
+        {
+            return Err("O renderizador isolado não confirmou a pintura PNG.".into());
+        }
         let mut marker = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
         writeln!(marker, "sandbox audit marker").map_err(|error| error.to_string())?;
         let port =
@@ -53,11 +79,27 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn render(&self, html: &str, width: i32) -> Result<Page, String> {
+    pub fn discover(&self, html: &str) -> Result<Vec<Resource>, String> {
+        let mut command = self.command();
+        command.args(["--discover-worker", "1"]);
+        let response = exchange(command, html.as_bytes())?;
+        let resources: Vec<Resource> =
+            serde_json::from_slice(&response).map_err(|_| "Manifesto IPC inválido.")?;
+        if resources.len() > MAX_RESOURCES || resources.iter().any(|item| item.href.len() > 8192) {
+            return Err("Manifesto IPC acima dos limites.".into());
+        }
+        Ok(resources)
+    }
+
+    pub fn render(&self, input: &RenderInput, width: i32) -> Result<Page, String> {
         let width = width.clamp(1, 8192).to_string();
         let mut command = self.command();
         command.args(["--render-worker", &width]);
-        let bytes = exchange(command, html.as_bytes())?;
+        let request = serde_json::to_vec(input).map_err(|error| error.to_string())?;
+        if request.len() as u64 > subresources::MAX_WIRE {
+            return Err("Pedido IPC acima do limite.".into());
+        }
+        let bytes = exchange(command, &request)?;
         let data = bytes
             .strip_prefix(&PROTOCOL)
             .ok_or("Versão de IPC inválida.")?;
@@ -182,19 +224,27 @@ pub fn run(width: &str) -> Result<(), String> {
     if !(1..=8192).contains(&width) {
         return Err("Largura fora dos limites.".into());
     }
-    let mut bytes = Vec::new();
-    io::stdin()
-        .take(MAX_INPUT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    let html = std::str::from_utf8(&bytes).map_err(|_| "O documento precisa estar em UTF-8.")?;
-    let nodes = apollo_engine::parse(html).map_err(|error| error.to_string())?;
-    let page = super::desktop::render_worker(&nodes, width)?;
+    let bytes = subresources::read_wire()?;
+    let request: RenderInput =
+        serde_json::from_slice(&bytes).map_err(|_| "Pedido IPC inválido.")?;
+    let nodes = apollo_engine::parse(&request.html).map_err(|error| error.to_string())?;
+    let page = super::desktop::render_worker(&nodes, subresources::decode(request.fetched), width)?;
     let mut output = io::stdout().lock();
     output
         .write_all(&PROTOCOL)
         .map_err(|error| error.to_string())?;
     serde_json::to_writer(output, &page).map_err(|error| error.to_string())
+}
+
+pub fn discover_child() -> Result<(), String> {
+    let mut html = String::new();
+    io::stdin()
+        .take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_string(&mut html)
+        .map_err(|error| error.to_string())?;
+    let nodes = apollo_engine::parse(&html).map_err(|error| error.to_string())?;
+    serde_json::to_writer(io::stdout().lock(), &assets::discover(&nodes))
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

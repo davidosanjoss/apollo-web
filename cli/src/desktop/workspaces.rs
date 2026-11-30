@@ -1,7 +1,7 @@
 use super::{BAR_HEIGHT, Browser, Fonts, WINDOW_TITLE, text};
 use crate::{
     cache::{self, Cache},
-    network::Session,
+    network::{Mode, Session},
     resources::{self, Limits, MIB},
     worker::Renderer,
 };
@@ -83,7 +83,7 @@ impl Tab {
                 .remote
                 .as_ref()
                 .and_then(|remote| remote.html.as_ref())
-                .map_or(0, |html| html.capacity() as u64)
+                .map_or(0, |html| html.estimated_bytes())
     }
 
     fn hibernate(&mut self) {
@@ -110,12 +110,19 @@ pub(super) struct Workspaces {
 }
 
 impl Workspaces {
-    pub(super) fn new(home: Url, renderer: Renderer) -> Result<Self, String> {
+    pub(super) fn new(home: Url, renderer: Renderer, mode: Mode) -> Result<Self, String> {
         let limits = Limits::from_env()?;
         let root = cache::data_root();
         let session = |name| {
-            let disk = root.as_ref().map(|root| Cache::new(root.join(name)));
-            Session::new(disk, limits.cache, limits.memory_cache).map(Arc::new)
+            let disk = root.as_ref().map(|root| {
+                let root = if mode == Mode::Public {
+                    root.join("public")
+                } else {
+                    root.clone()
+                };
+                Cache::new(root.join(name))
+            });
+            Session::with_mode(disk, limits.cache, limits.memory_cache, mode).map(Arc::new)
         };
         let sessions = [session(DIRECTORY_NAMES[0])?, session(DIRECTORY_NAMES[1])?];
         Ok(Self {
@@ -290,7 +297,12 @@ impl Workspaces {
         let mut candidates: Vec<_> = tabs
             .iter()
             .enumerate()
-            .filter(|(index, tab)| *index != active && !tab.sleeping && !tab.browser.pending())
+            .filter(|(index, tab)| {
+                *index != active
+                    && !tab.sleeping
+                    && !tab.browser.pending()
+                    && tab.browser.form_values.is_empty()
+            })
             .filter_map(|(index, tab)| {
                 let bytes = tab.estimate;
                 (bytes > 0).then_some((tab.used, index, bytes))
@@ -417,7 +429,7 @@ mod tests {
 
     #[test]
     fn pressure_releases_oldest_background_tab_and_resumption_restores_scroll() {
-        let url = crate::network::parse("http://127.0.0.1:8080/").unwrap();
+        let url = Mode::Loopback.parse("http://127.0.0.1:8080/").unwrap();
         let renderer = Arc::new(Renderer::new(&std::env::current_exe().unwrap()).unwrap());
         let make_session = || Arc::new(Session::new(None, 0, 0).unwrap());
         let workspaces = Workspaces {
@@ -445,7 +457,8 @@ mod tests {
         for (index, tab) in tabs.iter_mut().enumerate() {
             tab.used = index as u64;
             tab.browser.scroll = 24;
-            tab.browser.remote.as_mut().unwrap().html = Some(html.clone());
+            tab.browser.remote.as_mut().unwrap().html =
+                Some(Arc::new(super::super::RenderInput::new(html.clone())));
             tab.page = page();
             tab.estimate = 100;
         }
@@ -471,7 +484,7 @@ mod tests {
         sender
             .send(Ok(Rendered {
                 url: url.clone(),
-                html: html.clone(),
+                html: Arc::new(super::super::RenderInput::new(html.clone())),
                 page: page(),
             }))
             .unwrap();
