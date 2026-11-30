@@ -4,7 +4,7 @@ mod workspaces;
 use crate::{
     network,
     subresources::{self, RenderInput},
-    worker::Renderer,
+    worker::{LiveRenderer, Renderer},
 };
 use address::AddressBar;
 use apollo_engine::{
@@ -329,6 +329,7 @@ impl Browser {
                 renderer,
                 session,
                 scripting: false,
+                live: None,
                 html: None,
                 history: Vec::new(),
                 future: Vec::new(),
@@ -359,8 +360,15 @@ impl Browser {
             remote.width = width;
             if remote.job.is_none()
                 && let Some(html) = &remote.html
+                && (!remote.scripting || remote.live.is_some())
             {
-                remote.start(Action::Resize, remote.url.clone(), Some(html.clone()));
+                remote.start_job(
+                    Action::Resize,
+                    remote.url.clone(),
+                    Some(html.clone()),
+                    remote.live.clone(),
+                    None,
+                );
             }
             true
         } else {
@@ -386,12 +394,12 @@ impl Browser {
             Ok(result) => {
                 if matches!(job.action, Action::Script) && result.page.javascript_failed {
                     self.message = Some(
-                        "Clique JavaScript interrompido. A página anterior foi preservada.".into(),
+                        "Clique JavaScript interrompido. Use F5 para reiniciar a página.".into(),
                     );
                     return true;
                 }
                 if job.width != remote.width {
-                    remote.start(job.action, result.url, Some(result.html));
+                    remote.start_job(job.action, result.url, Some(result.html), result.live, None);
                     return true;
                 }
                 match job.action {
@@ -416,6 +424,7 @@ impl Browser {
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);
+                remote.live = result.live;
                 *page = result.page;
                 self.message = page
                     .javascript_failed
@@ -424,7 +433,14 @@ impl Browser {
                     self.reset_focus();
                 }
             }
-            Err(error) => self.message = Some(error),
+            Err(error) => {
+                if remote.scripting && matches!(job.action, Action::Script | Action::Resize) {
+                    remote.live = None;
+                    self.message = Some(format!("{error} Use F5 para reiniciar."));
+                } else {
+                    self.message = Some(error);
+                }
+            }
         }
         true
     }
@@ -467,21 +483,18 @@ impl Browser {
         if remote.job.is_some() || !valid_script_id(id) {
             return Err("Clique JavaScript indisponível.".into());
         }
-        let mut input = remote
-            .html
-            .as_deref()
-            .ok_or("Página indisponível.")?
-            .clone();
-        let clicks = input.clicks.as_mut().ok_or("Página sem JavaScript.")?;
-        if clicks.len() >= crate::javascript::MAX_CLICKS {
-            return Err("Limite de cliques alcançado. Use F5 para reiniciar a página.".into());
-        }
-        clicks.push(id.to_owned());
+        let input = remote.html.clone().ok_or("Página indisponível.")?;
+        let live = remote
+            .live
+            .clone()
+            .ok_or("A sessão JavaScript encerrou. Use F5 para reiniciar.")?;
         remote.width = width;
-        remote.start(
+        remote.start_job(
             Action::Script,
             remote.url.clone(),
-            Some(std::sync::Arc::new(input)),
+            Some(input),
+            Some(live),
+            Some(id.to_owned()),
         );
         Ok(())
     }
@@ -682,6 +695,7 @@ struct Remote {
     renderer: std::sync::Arc<Renderer>,
     session: std::sync::Arc<network::Session>,
     scripting: bool,
+    live: Option<LiveSession>,
     html: Option<std::sync::Arc<RenderInput>>,
     history: Vec<(reqwest::Url, i32)>,
     future: Vec<(reqwest::Url, i32)>,
@@ -706,10 +720,13 @@ struct Job {
     width: i32,
 }
 
+type LiveSession = std::sync::Arc<LiveRenderer>;
+
 struct Rendered {
     url: reqwest::Url,
     html: std::sync::Arc<RenderInput>,
     page: Page,
+    live: Option<LiveSession>,
 }
 
 impl Remote {
@@ -718,6 +735,17 @@ impl Remote {
         action: Action,
         url: reqwest::Url,
         html: Option<std::sync::Arc<RenderInput>>,
+    ) {
+        self.start_job(action, url, html, None, None);
+    }
+
+    fn start_job(
+        &mut self,
+        action: Action,
+        url: reqwest::Url,
+        html: Option<std::sync::Arc<RenderInput>>,
+        live: Option<LiveSession>,
+        click: Option<String>,
     ) {
         let renderer = self.renderer.clone();
         let session = self.session.clone();
@@ -733,18 +761,24 @@ impl Remote {
                         let (url, html) = session.fetch(url, matches!(action, Action::Reload))?;
                         let references = renderer.discover(&html)?;
                         let fetched = subresources::fetch(&session, &url, references);
-                        (
-                            url,
-                            std::sync::Arc::new(RenderInput {
-                                html,
-                                fetched,
-                                clicks: scripting.then(Vec::new),
-                            }),
-                        )
+                        (url, std::sync::Arc::new(RenderInput { html, fetched }))
                     }
                 };
-                let page = renderer.render(&html, width)?;
-                Ok(Rendered { url, html, page })
+                let (live, page) = if let Some(live) = live {
+                    let page = live.draw(width, click)?;
+                    (Some(live), page)
+                } else if scripting {
+                    let (worker, page) = renderer.open_javascript(html.clone(), width)?;
+                    (Some(std::sync::Arc::new(worker)), page)
+                } else {
+                    (None, renderer.render(&html, width)?)
+                };
+                Ok(Rendered {
+                    url,
+                    html,
+                    page,
+                    live,
+                })
             })();
             let _ = sender.send(result);
         });
@@ -1052,6 +1086,7 @@ mod tests {
                 url: next.clone(),
                 html: std::sync::Arc::new(RenderInput::new(html)),
                 page: next_page,
+                live: None,
             }))
             .unwrap();
         assert!(browser.poll_remote(&mut page));

@@ -13,11 +13,10 @@ const MAX_CSS: usize = 128 * 1024;
 const MAX_PNG: usize = 256 * 1024;
 const BATCH_BUDGET: usize = 768 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct RenderInput {
     pub html: String,
     pub fetched: Vec<Fetched>,
-    pub clicks: Option<Vec<String>>,
 }
 
 impl RenderInput {
@@ -25,17 +24,10 @@ impl RenderInput {
         Self {
             html,
             fetched: Vec::new(),
-            clicks: None,
         }
     }
     pub fn estimated_bytes(&self) -> u64 {
         (self.html.capacity()
-            + self
-                .clicks
-                .iter()
-                .flatten()
-                .map(String::capacity)
-                .sum::<usize>()
             + self
                 .fetched
                 .iter()
@@ -44,7 +36,7 @@ impl RenderInput {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Fetched {
     pub resource: Resource,
     pub body: Vec<u8>,

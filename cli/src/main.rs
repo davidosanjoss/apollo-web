@@ -67,6 +67,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return worker::discover_child().map_err(Into::into);
     }
     #[cfg(feature = "desktop")]
+    if mode == "--live-worker" {
+        return worker::run_live().map_err(Into::into);
+    }
+    #[cfg(feature = "desktop")]
     if mode == "--render-worker" {
         return worker::run(path.to_str().ok_or(HELP)?).map_err(Into::into);
     }

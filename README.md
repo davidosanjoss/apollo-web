@@ -56,7 +56,7 @@ O Apollo busca o documento HTML solicitado, com corpo UTF-8 de até 1 MiB, até 
 
 ### Isolamento experimental
 
-Antes de buscar o documento, o navegador verifica se o renderizador isolado consegue iniciar e responder. O processo principal mantém a rede e a janela. Um processo descartável recebe HTML por pipe e devolve uma lista tipada de comandos de pintura. O processo tem namespaces separados, inclusive o de rede, ambiente limpo e montagens somente de leitura para o executável, a fonte e os diretórios de bibliotecas do sistema. A configuração dispensa acesso à pasta pessoal, à sessão gráfica e ao perfil do navegador. [Bubblewrap](https://github.com/containers/bubblewrap/blob/main/README.md)
+Antes de buscar o documento, o navegador verifica se o renderizador isolado consegue iniciar e responder. O processo principal mantém a rede e a janela. O renderizador recebe HTML por pipe e devolve uma lista tipada de comandos de pintura. Em `window-js`, ele acompanha o documento aberto. O processo tem namespaces separados, inclusive o de rede, ambiente limpo e montagens somente de leitura para o executável, a fonte e os diretórios de bibliotecas do sistema. A configuração dispensa acesso à pasta pessoal, à sessão gráfica e ao perfil do navegador. [Bubblewrap](https://github.com/containers/bubblewrap/blob/main/README.md)
 
 O processo principal valida o tamanho, a versão e os campos da resposta. O renderizador tem prazo de três segundos, dois segundos de CPU, 512 MiB de espaço de endereçamento virtual por processo e resposta de até 16 MiB. A interface continua processando eventos durante a busca e conserva a última página desenhada se a busca ou a renderização falhar. Use F5 para recarregar ou siga de novo o link. O modo `window` de arquivos locais continua usando o motor no processo principal.
 
@@ -91,9 +91,9 @@ cargo run --locked -p apollo-cli --features desktop -- check-javascript
 cargo run --locked -p apollo-cli --features desktop -- window-js http://127.0.0.1:8765/javascript-local.html
 ```
 
-O QuickJS-NG roda no renderizador descartável. A ponte inicial oferece `document.getElementById`, `textContent`, `onclick` e registro e remoção de listeners de clique. Use `<button type="button" id="...">` para receber eventos. Alterações de texto são aplicadas ao DOM Rust depois que o script termina. O runtime tem 32 MiB de heap, pilha de 512 KiB e orçamento de 100 ms para scripts e eventos de cada renderização.
+O QuickJS-NG roda em um renderizador isolado que mantém um contexto por documento aberto. A ponte inicial oferece `document.getElementById`, `textContent`, `onclick` e registro e remoção de listeners de clique. Use `<button type="button" id="...">` para receber eventos. Alterações de texto são aplicadas ao DOM Rust depois que o script termina. O runtime tem 32 MiB de heap, pilha de 512 KiB e orçamento de 100 ms por execução inicial ou clique. O sistema mantém o limite acumulado de 2 s de CPU por processo isolado.
 
-O processo isolado recria o contexto e repete até 24 cliques registrados por página para reconstruir o contador. Recarregar, navegar ou hibernar a aba reinicia o histórico de cliques. Scripts externos, módulos, temporizadores, APIs de rede, armazenamento e JavaScript em páginas públicas ficam fora deste modo.
+Cada clique é entregue uma vez ao contexto existente. Redimensionar recalcula o layout com o DOM atual. Recarregar, navegar, fechar ou hibernar encerra o contexto daquele documento. Uma falha de script preserva o último DOM válido e requer `F5` para retomar os eventos JavaScript. Scripts externos, módulos, temporizadores, APIs de rede, armazenamento e JavaScript em páginas públicas ficam fora deste modo.
 
 ## Workspaces e limites de recursos
 
@@ -118,7 +118,7 @@ APOLLO_RAM_MIB=1 APOLLO_CACHE_MIB=8 APOLLO_MEMORY_CACHE_MIB=4 \
 
 O cache optativo só guarda respostas HTML HTTP 200 a requisições sem cookies com `Cache-Control: public, max-age=...`. Respostas com `Set-Cookie`, `Vary`, `private`, `no-store` ou `no-cache` ficam fora da política. O cache em disco usa `$XDG_CACHE_HOME/apollo-rust/http` ou `~/.cache/apollo-rust/http`, em subdiretórios por workspace. A cota mede os bytes dos arquivos de resposta. Ao diminuir a cota, o Apollo remove as entradas mais antigas até caber no orçamento. Com zero, esvazia o cache do workspace. `F5` busca uma versão nova na rede. O servidor Python da demonstração serve páginas sem a política explícita de cache, então o contador permanece em zero com essas fixtures.
 
-A meta usa o PSS do processo principal quando disponível e a estimativa da memória retida pelas abas e caches. Sob pressão, o Apollo limpa cache em RAM e hiberna as abas inativas menos recentes. Uma aba hibernada descarta o HTML e os comandos de pintura, conserva URL, histórico e rolagem, e recarrega ao ser selecionada. A aba ativa e aquelas com carregamento em curso ficam fora da hibernação. A meta pode ser excedida pelo consumo da janela ou por trabalho em andamento.
+A meta usa o PSS do processo principal quando disponível, o heap reportado pelos contextos JavaScript e a estimativa da memória retida pelas abas e caches. Sob pressão, o Apollo limpa cache em RAM e hiberna as abas inativas menos recentes. Uma aba hibernada descarta o HTML e os comandos de pintura, conserva URL, histórico e rolagem, e recarrega ao ser selecionada. A aba ativa e aquelas com carregamento em curso ficam fora da hibernação. A meta pode ser excedida pelo consumo da janela ou por trabalho em andamento.
 
 Em um Linux com systemd e controlador de memória disponível para o usuário, o sistema pode aplicar um teto ao navegador e aos seus processos filhos. O painel mostra o teto efetivo detectado no cgroup. Compile antes de abrir o navegador no escopo:
 

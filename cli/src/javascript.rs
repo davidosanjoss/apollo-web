@@ -1,13 +1,13 @@
 use apollo_engine::{Node, layout::forms::valid_script_id};
-use rquickjs::{Context, Function, Runtime};
+use rquickjs::{Context, Function, Persistent, Runtime};
 use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-pub const MAX_CLICKS: usize = 24;
 const MAX_IDS: usize = 256;
 const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 const MAX_SCRIPTS: usize = 32;
@@ -21,68 +21,103 @@ struct Entry {
     dirty: bool,
 }
 
-pub fn execute(nodes: &mut [Node], clicks: &[String]) -> Result<(), String> {
-    if clicks.len() > MAX_CLICKS || !clicks.iter().all(|id| valid_script_id(id)) {
-        return Err("Eventos JavaScript acima do limite.".into());
-    }
-    let mut scripts = Vec::new();
-    let mut entries = HashMap::new();
-    collect(nodes, &mut scripts, &mut entries);
-    if scripts.len() > MAX_SCRIPTS
-        || scripts.iter().map(|script| script.len()).sum::<usize>() > MAX_SCRIPT_BYTES
-    {
-        return Err("Scripts JavaScript acima do limite.".into());
-    }
-    if scripts.is_empty() {
-        return Ok(());
-    }
-    let entries = Rc::new(RefCell::new(entries));
-    evaluate(&scripts, clicks, &entries)?;
-    apply(nodes, &mut entries.borrow_mut());
-    Ok(())
+// Persistent handles must be dropped before the context and runtime.
+pub struct DocumentScripts {
+    dispatch: Persistent<Function<'static>>,
+    context: Context,
+    runtime: Runtime,
+    deadline: Arc<Mutex<Instant>>,
+    entries: Rc<RefCell<HashMap<String, Entry>>>,
 }
 
-fn evaluate(
-    scripts: &[&str],
-    clicks: &[String],
-    entries: &Rc<RefCell<HashMap<String, Entry>>>,
-) -> Result<(), String> {
-    let runtime = Runtime::new().map_err(|error| error.to_string())?;
-    runtime.set_memory_limit(32 * 1024 * 1024);
-    runtime.set_max_stack_size(512 * 1024);
-    let context = Context::full(&runtime).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + DEADLINE;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-    context
-        .with(|ctx| -> rquickjs::Result<()> {
-            let read = entries.clone();
-            let write = entries.clone();
-            let dispatch: Function = ctx.eval(ADAPTER)?;
-            // Keep host functions private to the adapter closure.
-            let bind: Function = dispatch.call((
-                Function::new(ctx.clone(), move |id: String| {
-                    read.borrow().get(&id).map(|entry| entry.text.clone())
-                })?,
-                Function::new(ctx.clone(), move |id: String, value: String| {
-                    if value.len() <= MAX_TEXT
-                        && let Some(entry) = write.borrow_mut().get_mut(&id)
-                    {
-                        entry.text = value;
-                        entry.dirty = true;
-                    }
-                })?,
-            ))?;
-            for script in scripts {
-                ctx.eval::<(), _>(script.as_bytes())?;
-            }
-            for id in clicks {
-                if entries.borrow().get(id).is_some_and(|entry| entry.button) {
-                    bind.call::<_, ()>((id.clone(),))?;
+impl DocumentScripts {
+    pub fn start(nodes: &mut [Node]) -> Result<Self, String> {
+        let mut scripts = Vec::new();
+        let mut entries = HashMap::new();
+        collect(nodes, &mut scripts, &mut entries);
+        if scripts.len() > MAX_SCRIPTS
+            || scripts.iter().map(|script| script.len()).sum::<usize>() > MAX_SCRIPT_BYTES
+        {
+            return Err("Scripts JavaScript acima do limite.".into());
+        }
+        let entries = Rc::new(RefCell::new(entries));
+        let runtime = Runtime::new().map_err(|error| error.to_string())?;
+        runtime.set_memory_limit(32 * 1024 * 1024);
+        runtime.set_max_stack_size(512 * 1024);
+        let context = Context::full(&runtime).map_err(|error| error.to_string())?;
+        let deadline = Arc::new(Mutex::new(Instant::now() + DEADLINE));
+        let interrupt = deadline.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            interrupt
+                .lock()
+                .is_ok_and(|deadline| Instant::now() >= *deadline)
+        })));
+        let dispatch = context
+            .with(|ctx| -> rquickjs::Result<_> {
+                let read = entries.clone();
+                let write = entries.clone();
+                let adapter: Function = ctx.eval(ADAPTER)?;
+                let dispatch: Function = adapter.call((
+                    Function::new(ctx.clone(), move |id: String| {
+                        read.borrow().get(&id).map(|entry| entry.text.clone())
+                    })?,
+                    Function::new(ctx.clone(), move |id: String, value: String| {
+                        if value.len() <= MAX_TEXT
+                            && let Some(entry) = write.borrow_mut().get_mut(&id)
+                        {
+                            entry.text = value;
+                            entry.dirty = true;
+                        }
+                    })?,
+                ))?;
+                for script in scripts {
+                    ctx.eval::<(), _>(script.as_bytes())?;
                 }
-            }
-            Ok(())
-        })
-        .map_err(|_| "Script inline interrompido ou inválido.".to_owned())
+                Ok(Persistent::save(&ctx, dispatch))
+            })
+            .map_err(|_| "Script inline interrompido ou inválido.".to_owned())?;
+        let session = Self {
+            dispatch,
+            context,
+            runtime,
+            deadline,
+            entries,
+        };
+        session.commit(nodes);
+        Ok(session)
+    }
+
+    pub fn click(&self, nodes: &mut [Node], id: &str) -> Result<(), String> {
+        if !valid_script_id(id)
+            || !self
+                .entries
+                .borrow()
+                .get(id)
+                .is_some_and(|entry| entry.button)
+        {
+            return Err("Botão JavaScript indisponível.".into());
+        }
+        *self.deadline.lock().map_err(|error| error.to_string())? = Instant::now() + DEADLINE;
+        self.context
+            .with(|ctx| {
+                let dispatch = self.dispatch.clone().restore(&ctx)?;
+                dispatch.call::<_, ()>((id,))
+            })
+            .map_err(|_| "Clique JavaScript interrompido ou inválido.".to_owned())?;
+        self.commit(nodes);
+        Ok(())
+    }
+
+    pub fn heap_bytes(&self) -> u64 {
+        self.runtime.memory_usage().memory_used_size.max(0) as u64
+    }
+
+    fn commit(&self, nodes: &mut [Node]) {
+        apply(nodes, &mut self.entries.borrow_mut());
+        let mut current = HashMap::new();
+        collect(nodes, &mut Vec::new(), &mut current);
+        *self.entries.borrow_mut() = current;
+    }
 }
 
 fn collect<'a>(
@@ -196,8 +231,11 @@ mod tests {
     #[test]
     fn inline_scripts_mutate_rust_nodes_and_order_click_listeners() {
         let mut nodes = parse(include_str!("../../fixtures/javascript-local.html")).unwrap();
-        execute(&mut nodes, &["counter".into(), "counter".into()]).unwrap();
-        assert!(render_text(&nodes).contains("Cliques-2"));
+        let session = DocumentScripts::start(&mut nodes).unwrap();
+        for _ in 0..30 {
+            session.click(&mut nodes, "counter").unwrap();
+        }
+        assert!(render_text(&nodes).contains("Cliques-30"));
     }
 
     #[test]
@@ -216,7 +254,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        execute(&mut nodes, &[]).unwrap();
+        DocumentScripts::start(&mut nodes).unwrap();
         assert_eq!(render_text(&nodes), "<p>literal</p>");
     }
 
@@ -226,7 +264,7 @@ mod tests {
             let mut nodes = parse(&format!(
                 "<p id=result>preservado</p><script>document.getElementById('result').textContent='parcial'; {source}</script>"
             )).unwrap();
-            assert!(execute(&mut nodes, &[]).is_err());
+            assert!(DocumentScripts::start(&mut nodes).is_err());
             assert_eq!(render_text(&nodes), "preservado");
         }
     }
@@ -246,7 +284,8 @@ mod tests {
         "#,
         )
         .unwrap();
-        assert!(execute(&mut nodes, &["run".into()]).is_err());
+        let session = DocumentScripts::start(&mut nodes).unwrap();
+        assert!(session.click(&mut nodes, "run").is_err());
         let text = render_text(&nodes);
         assert!(text.contains("preservado"));
         assert!(!text.contains("parcial"));

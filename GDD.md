@@ -68,7 +68,7 @@ A etapa 5 prepara `0.1.0-alpha.1` para Linux x86_64, com binário, pacote de fon
 
 A etapa 6 começa na versão de desenvolvimento `0.1.0-alpha.2`, com combinadores de filho e descendente, `:first-child` e quatro pares de referência do WPT. O layout passou a calcular largura, altura e espaçamento de caixas com mais precisão, e o modo de teste ganhou edição de endereço por teclado. As próximas entregas dependem da priorização de páginas e recursos do alfa. [Proveniência e método dos testes](engine/tests/wpt/README.md)
 
-O incremento seguinte da etapa 6 acrescenta CSS externo, PNG, Flexbox básico, foco, formulários GET e histórico de avanço. O piloto HTTPS público usa `window-web`, com diagnóstico obrigatório da sandbox e restrições de protocolo, DNS e origem. A primeira integração JavaScript usa QuickJS-NG via `rquickjs`, escolhido após comparar tamanho, partida, memória e execução na sandbox com Boa e V8. Ela começa em loopback com scripts inline, acesso mínimo ao DOM e eventos de clique.
+O incremento seguinte da etapa 6 acrescenta CSS externo, PNG, Flexbox básico, foco, formulários GET e histórico de avanço. O piloto HTTPS público usa `window-web`, com diagnóstico obrigatório da sandbox e restrições de protocolo, DNS e origem. A primeira integração JavaScript usa QuickJS-NG via `rquickjs`, escolhido após comparar tamanho, partida, memória e execução na sandbox com Boa e V8. O modo de loopback usa scripts inline, DOM mínimo e eventos de clique em um contexto que acompanha o documento de cada aba. O redimensionamento reutiliza o estado e a hibernação libera o processo.
 
 ## Estratégia de testes
 

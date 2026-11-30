@@ -59,6 +59,7 @@ pub struct Page {
     pub forms: Vec<Form>,
     pub controls: Vec<Control>,
     pub javascript_failed: bool,
+    pub javascript_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -98,12 +99,13 @@ impl Page {
                 control.name.capacity() + control.value.capacity() + control.label.capacity()
             })
             .sum::<usize>();
-        (commands + text_bytes + links + images + forms + controls) as u64
+        (commands + text_bytes + links + images + forms + controls) as u64 + self.javascript_bytes
     }
 
     #[cfg(feature = "serde")]
     pub fn validate(&self) -> bool {
         (0..=MAX_LAYOUT_EXTENT).contains(&self.height)
+            && self.javascript_bytes <= 32 * 1024 * 1024
             && self.forms.len() <= MAX_CONTROLS
             && self.forms.iter().all(|form| form.action.len() <= 8192)
             && self.controls.len() <= MAX_CONTROLS
@@ -258,6 +260,7 @@ pub fn layout_with_assets(
             forms: Vec::new(),
             controls: Vec::new(),
             javascript_failed: false,
+            javascript_bytes: 0,
         },
         sheet: &sheet,
         image_keys: &assets.image_keys,

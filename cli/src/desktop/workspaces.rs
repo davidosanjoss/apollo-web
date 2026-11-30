@@ -91,6 +91,7 @@ impl Tab {
         self.page = Page::default();
         if let Some(remote) = &mut self.browser.remote {
             remote.html = None;
+            remote.live = None;
         }
         self.sleeping = true;
         self.estimate = 0;
@@ -295,7 +296,11 @@ impl Workspaces {
                 .iter()
                 .map(|session| session.memory_bytes())
                 .sum::<u64>();
-        let total = self.pss.unwrap_or(0).max(estimate);
+        let script_heap = tabs
+            .iter()
+            .map(|tab| tab.page.javascript_bytes)
+            .sum::<u64>();
+        let total = self.pss.map_or(0, |pss| pss + script_heap).max(estimate);
         if total <= self.limits.memory {
             return false;
         }
@@ -498,6 +503,7 @@ mod tests {
                 url: url.clone(),
                 html: Arc::new(super::super::RenderInput::new(html.clone())),
                 page: page(),
+                live: None,
             }))
             .unwrap();
         assert!(tabs[1].poll());
