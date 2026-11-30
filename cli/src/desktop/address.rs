@@ -115,7 +115,9 @@ impl AddressBar {
                 let Some(field) = page.controls.get(index) else {
                     return false;
                 };
-                if field.kind == ControlKind::Submit {
+                if field.kind == ControlKind::ScriptButton {
+                    browser.message = browser.click_script(&field.name, width).err();
+                } else if field.kind == ControlKind::Submit {
                     browser.message = browser.submit_form(page, index, width).err();
                 } else {
                     self.edit = Some(Edit {

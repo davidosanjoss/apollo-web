@@ -82,6 +82,19 @@ cargo run --locked -p apollo-cli --features desktop -- window-web https://exampl
 
 O diagnóstico da sandbox precisa passar antes de abrir a janela pública e verifica também a decodificação PNG no processo isolado. O modo usa HTTPS na porta 443, sem proxy, e recusa nomes locais ou endereços privados e especiais retornados pelo DNS. Links acionados pelo usuário podem abrir outro domínio HTTPS. Recursos, formulários e redirecionamentos mantêm a origem. Os caches do modo público usam um diretório separado dos caches de loopback. [Política de segurança](SECURITY.md)
 
+## JavaScript local com QuickJS-NG
+
+O modo experimental `window-js` executa JavaScript inline em páginas de loopback. Com o servidor de exemplo em execução, abra o contador e clique no botão ou use `Tab` seguido de `Enter`.
+
+```sh
+cargo run --locked -p apollo-cli --features desktop -- check-javascript
+cargo run --locked -p apollo-cli --features desktop -- window-js http://127.0.0.1:8765/javascript-local.html
+```
+
+O QuickJS-NG roda no renderizador descartável. A ponte inicial oferece `document.getElementById`, `textContent`, `onclick` e registro e remoção de listeners de clique. Use `<button type="button" id="...">` para receber eventos. Alterações de texto são aplicadas ao DOM Rust depois que o script termina. O runtime tem 32 MiB de heap, pilha de 512 KiB e orçamento de 100 ms para scripts e eventos de cada renderização.
+
+O processo isolado recria o contexto e repete até 24 cliques registrados por página para reconstruir o contador. Recarregar, navegar ou hibernar a aba reinicia o histórico de cliques. Scripts externos, módulos, temporizadores, APIs de rede, armazenamento e JavaScript em páginas públicas ficam fora deste modo.
+
 ## Workspaces e limites de recursos
 
 Os controles ficam disponíveis no modo `window-url`. A janela começa em **Pessoal**; `Ctrl+2` abre **Trabalho** na URL inicial e `Ctrl+1` retorna. `Ctrl+T` abre a URL atual em outra aba no mesmo workspace. Use `Ctrl+Tab` para alternar entre abas do workspace e `Ctrl+W` para fechar a aba. O protótipo comporta até 12 abas por janela.

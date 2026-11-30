@@ -42,6 +42,7 @@ impl Renderer {
     pub fn audit(&self) -> Result<(), String> {
         let input = RenderInput {
             html: "<img src='audit.png'>".into(),
+            clicks: None,
             fetched: vec![Fetched {
                 resource: Resource {
                     kind: assets::ResourceKind::Png,
@@ -75,6 +76,22 @@ impl Renderer {
         let reply = exchange(command, path.as_bytes())?;
         if reply != b"APOLLO-AUDIT-1" {
             return Err("A política de isolamento falhou no diagnóstico.".into());
+        }
+        Ok(())
+    }
+
+    pub fn audit_javascript(&self) -> Result<(), String> {
+        self.audit()?;
+        let input = RenderInput {
+            html: include_str!("../../fixtures/javascript-local.html").into(),
+            fetched: Vec::new(),
+            clicks: Some(vec!["counter".into()]),
+        };
+        let page = self.render(&input, 500)?;
+        if page.javascript_failed || !page.commands.iter().any(|command| {
+            matches!(command, apollo_engine::layout::Paint::Text { value, .. } if value == "Cliques-1")
+        }) {
+            return Err("O QuickJS-NG isolado não confirmou o evento JavaScript.".into());
         }
         Ok(())
     }
@@ -227,8 +244,15 @@ pub fn run(width: &str) -> Result<(), String> {
     let bytes = subresources::read_wire()?;
     let request: RenderInput =
         serde_json::from_slice(&bytes).map_err(|_| "Pedido IPC inválido.")?;
-    let nodes = apollo_engine::parse(&request.html).map_err(|error| error.to_string())?;
-    let page = super::desktop::render_worker(&nodes, subresources::decode(request.fetched), width)?;
+    let mut nodes = apollo_engine::parse(&request.html).map_err(|error| error.to_string())?;
+    let mut assets = subresources::decode(request.fetched);
+    assets.scripting = request.clicks.is_some();
+    let javascript_failed = request
+        .clicks
+        .as_deref()
+        .is_some_and(|clicks| crate::javascript::execute(&mut nodes, clicks).is_err());
+    let mut page = super::desktop::render_worker(&nodes, assets, width)?;
+    page.javascript_failed = javascript_failed;
     let mut output = io::stdout().lock();
     output
         .write_all(&PROTOCOL)

@@ -99,6 +99,7 @@ impl Tab {
 
 pub(super) struct Workspaces {
     home: Url,
+    scripting: bool,
     renderer: Arc<Renderer>,
     sessions: [Arc<Session>; 2],
     limits: Limits,
@@ -110,7 +111,12 @@ pub(super) struct Workspaces {
 }
 
 impl Workspaces {
-    pub(super) fn new(home: Url, renderer: Renderer, mode: Mode) -> Result<Self, String> {
+    pub(super) fn new(
+        home: Url,
+        renderer: Renderer,
+        mode: Mode,
+        scripting: bool,
+    ) -> Result<Self, String> {
         let limits = Limits::from_env()?;
         let root = cache::data_root();
         let session = |name| {
@@ -127,6 +133,7 @@ impl Workspaces {
         let sessions = [session(DIRECTORY_NAMES[0])?, session(DIRECTORY_NAMES[1])?];
         Ok(Self {
             home,
+            scripting,
             renderer: Arc::new(renderer),
             sessions,
             limits,
@@ -139,7 +146,10 @@ impl Workspaces {
     }
 
     pub(super) fn browser(&self, url: Url, workspace: usize) -> Browser {
-        Browser::remote(url, self.renderer.clone(), self.sessions[workspace].clone())
+        let mut browser =
+            Browser::remote(url, self.renderer.clone(), self.sessions[workspace].clone());
+        browser.remote.as_mut().expect("workspace tab").scripting = self.scripting;
+        browser
     }
 
     pub(super) fn handle(
@@ -331,8 +341,9 @@ impl Workspaces {
             .count();
         let total = tabs.iter().filter(|tab| tab.workspace == workspace).count();
         format!(
-            "{WINDOW_TITLE} · {} · Aba {number}/{total} · Ctrl+L Endereço · F2 Recursos",
-            NAMES[workspace]
+            "{WINDOW_TITLE} · {} · Aba {number}/{total} · Ctrl+L Endereço · F2 Recursos{}",
+            NAMES[workspace],
+            if self.scripting { " · JS local" } else { "" }
         )
     }
 
@@ -434,6 +445,7 @@ mod tests {
         let make_session = || Arc::new(Session::new(None, 0, 0).unwrap());
         let workspaces = Workspaces {
             home: url.clone(),
+            scripting: false,
             renderer,
             sessions: [make_session(), make_session()],
             limits: Limits {

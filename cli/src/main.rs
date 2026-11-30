@@ -8,6 +8,8 @@ mod cache;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
+mod javascript;
+#[cfg(feature = "desktop")]
 mod network;
 #[cfg(feature = "desktop")]
 mod resources;
@@ -16,8 +18,9 @@ mod subresources;
 #[cfg(feature = "desktop")]
 mod worker;
 
-const HELP: &str = "Uso: apollo <tokens|tree|text|window|window-url|window-web> <arquivo.html>
-Os modos gráficos exigem --features desktop. Diagnóstico: apollo check-sandbox.";
+const HELP: &str =
+    "Uso: apollo <tokens|tree|text|window|window-url|window-web|window-js> <arquivo.html>
+Os modos gráficos exigem --features desktop. Diagnóstico: apollo check-sandbox ou apollo check-javascript.";
 
 fn main() -> ExitCode {
     match run() {
@@ -45,6 +48,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("Sandbox verificada: renderização, IPC, arquivos privados, ambiente e rede.");
         return Ok(());
     }
+    #[cfg(feature = "desktop")]
+    if args.len() == 1 && args[0] == "check-javascript" {
+        worker::Renderer::new(&desktop::font_path()?)?.audit_javascript()?;
+        println!("QuickJS-NG verificado: sandbox, evento de clique e atualização do DOM.");
+        return Ok(());
+    }
     let [mode, path] = args.as_slice() else {
         return Err(HELP.into());
     };
@@ -61,7 +70,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if mode == "--render-worker" {
         return worker::run(path.to_str().ok_or(HELP)?).map_err(Into::into);
     }
-    if matches!(mode, "window-url" | "window-web") {
+    if matches!(mode, "window-url" | "window-web" | "window-js") {
         #[cfg(feature = "desktop")]
         return desktop::run_url(
             path.to_str().ok_or(HELP)?,
@@ -70,6 +79,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 network::Mode::Loopback
             },
+            mode == "window-js",
         )
         .map_err(Into::into);
         #[cfg(not(feature = "desktop"))]

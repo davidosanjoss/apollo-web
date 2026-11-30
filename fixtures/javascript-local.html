@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <title>JavaScript local no Apollo Web</title>
+  <style>
+    body { background-color: #eef3f8; padding: 20px; }
+    h1 { color: #193f64; }
+  </style>
+</head>
+<body>
+  <h1>JavaScript local</h1>
+  <p id="status">Cliques-0</p>
+  <button type="button" id="counter">Contar clique</button>
+  <script>
+    let count = 0;
+    document.getElementById("counter").addEventListener("click", () => {
+      count += 1;
+      document.getElementById("status").textContent = "Cliques-" + count;
+    });
+  </script>
+</body>
+</html>

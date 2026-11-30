@@ -1,0 +1,254 @@
+use apollo_engine::{Node, layout::forms::valid_script_id};
+use rquickjs::{Context, Function, Runtime};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+pub const MAX_CLICKS: usize = 24;
+const MAX_IDS: usize = 256;
+const MAX_SCRIPT_BYTES: usize = 64 * 1024;
+const MAX_SCRIPTS: usize = 32;
+const MAX_TEXT: usize = 4096;
+const DEADLINE: Duration = Duration::from_millis(100);
+const ADAPTER: &str = include_str!("javascript/dom.js");
+
+struct Entry {
+    text: String,
+    button: bool,
+    dirty: bool,
+}
+
+pub fn execute(nodes: &mut [Node], clicks: &[String]) -> Result<(), String> {
+    if clicks.len() > MAX_CLICKS || !clicks.iter().all(|id| valid_script_id(id)) {
+        return Err("Eventos JavaScript acima do limite.".into());
+    }
+    let mut scripts = Vec::new();
+    let mut entries = HashMap::new();
+    collect(nodes, &mut scripts, &mut entries);
+    if scripts.len() > MAX_SCRIPTS
+        || scripts.iter().map(|script| script.len()).sum::<usize>() > MAX_SCRIPT_BYTES
+    {
+        return Err("Scripts JavaScript acima do limite.".into());
+    }
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let entries = Rc::new(RefCell::new(entries));
+    evaluate(&scripts, clicks, &entries)?;
+    apply(nodes, &mut entries.borrow_mut());
+    Ok(())
+}
+
+fn evaluate(
+    scripts: &[&str],
+    clicks: &[String],
+    entries: &Rc<RefCell<HashMap<String, Entry>>>,
+) -> Result<(), String> {
+    let runtime = Runtime::new().map_err(|error| error.to_string())?;
+    runtime.set_memory_limit(32 * 1024 * 1024);
+    runtime.set_max_stack_size(512 * 1024);
+    let context = Context::full(&runtime).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + DEADLINE;
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    context
+        .with(|ctx| -> rquickjs::Result<()> {
+            let read = entries.clone();
+            let write = entries.clone();
+            let dispatch: Function = ctx.eval(ADAPTER)?;
+            // Keep host functions private to the adapter closure.
+            let bind: Function = dispatch.call((
+                Function::new(ctx.clone(), move |id: String| {
+                    read.borrow().get(&id).map(|entry| entry.text.clone())
+                })?,
+                Function::new(ctx.clone(), move |id: String, value: String| {
+                    if value.len() <= MAX_TEXT
+                        && let Some(entry) = write.borrow_mut().get_mut(&id)
+                    {
+                        entry.text = value;
+                        entry.dirty = true;
+                    }
+                })?,
+            ))?;
+            for script in scripts {
+                ctx.eval::<(), _>(script.as_bytes())?;
+            }
+            for id in clicks {
+                if entries.borrow().get(id).is_some_and(|entry| entry.button) {
+                    bind.call::<_, ()>((id.clone(),))?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|_| "Script inline interrompido ou inválido.".to_owned())
+}
+
+fn collect<'a>(
+    nodes: &'a [Node],
+    scripts: &mut Vec<&'a str>,
+    entries: &mut HashMap<String, Entry>,
+) {
+    for node in nodes {
+        let Node::Element {
+            name,
+            attrs,
+            children,
+        } = node
+        else {
+            continue;
+        };
+        if name == "script" {
+            let standard = attr(attrs, "type").is_none_or(|kind| {
+                matches!(
+                    kind.trim().to_ascii_lowercase().as_str(),
+                    "" | "text/javascript" | "application/javascript"
+                )
+            });
+            if standard && attr(attrs, "src").is_none() {
+                for child in children {
+                    if let Node::Text(source) = child
+                        && scripts.len() <= MAX_SCRIPTS
+                    {
+                        scripts.push(source);
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(name.as_str(), "template" | "style" | "link" | "meta") {
+            continue;
+        }
+        if entries.len() < MAX_IDS
+            && let Some(id) = attr(attrs, "id").filter(|id| valid_script_id(id))
+        {
+            let mut text = String::new();
+            text_content(children, &mut text);
+            entries.entry(id.to_owned()).or_insert_with(|| Entry {
+                text,
+                button: name == "button"
+                    && attr(attrs, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("button"))
+                    && attr(attrs, "disabled").is_none(),
+                dirty: false,
+            });
+        }
+        collect(children, scripts, entries);
+    }
+}
+
+fn text_content(nodes: &[Node], text: &mut String) {
+    for node in nodes {
+        if text.len() >= MAX_TEXT {
+            break;
+        }
+        match node {
+            Node::Text(value) => {
+                let end = value.floor_char_boundary(value.len().min(MAX_TEXT - text.len()));
+                text.push_str(&value[..end]);
+                if end < value.len() {
+                    break;
+                }
+            }
+            Node::Element { children, .. } => text_content(children, text),
+        }
+    }
+}
+
+fn apply(nodes: &mut [Node], entries: &mut HashMap<String, Entry>) {
+    for node in nodes {
+        let Node::Element {
+            name,
+            attrs,
+            children,
+        } = node
+        else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "template" | "style" | "script" | "link" | "meta"
+        ) {
+            continue;
+        }
+        if let Some(entry) = attr(attrs, "id").and_then(|id| entries.remove(id))
+            && entry.dirty
+        {
+            *children = vec![Node::Text(entry.text)];
+        } else {
+            apply(children, entries);
+        }
+    }
+}
+
+fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apollo_engine::{parse, render_text};
+
+    #[test]
+    fn inline_scripts_mutate_rust_nodes_and_order_click_listeners() {
+        let mut nodes = parse(include_str!("../../fixtures/javascript-local.html")).unwrap();
+        execute(&mut nodes, &["counter".into(), "counter".into()]).unwrap();
+        assert!(render_text(&nodes).contains("Cliques-2"));
+    }
+
+    #[test]
+    fn page_has_no_native_io_and_scripts_with_src_or_module_are_ignored() {
+        let mut nodes = parse(
+            r#"
+            <p id="result">original</p>
+            <script src="/external.js">throw Error("external fallback");</script>
+            <script type="module">throw Error("module");</script>
+            <script>
+              let names = ["fetch", "XMLHttpRequest", "require", "process", "Deno", "std", "os"];
+              if (names.some(name => globalThis[name] !== undefined)) throw Error("native API");
+              if (document.getElementById("missing") !== null) throw Error("unexpected element");
+              document.getElementById("result").textContent = "<p>literal</p>";
+            </script>
+        "#,
+        )
+        .unwrap();
+        execute(&mut nodes, &[]).unwrap();
+        assert_eq!(render_text(&nodes), "<p>literal</p>");
+    }
+
+    #[test]
+    fn interrupt_and_heap_limits_keep_the_original_document() {
+        for source in ["while (true) {}", "new ArrayBuffer(40 * 1024 * 1024)"] {
+            let mut nodes = parse(&format!(
+                "<p id=result>preservado</p><script>document.getElementById('result').textContent='parcial'; {source}</script>"
+            )).unwrap();
+            assert!(execute(&mut nodes, &[]).is_err());
+            assert_eq!(render_text(&nodes), "preservado");
+        }
+    }
+
+    #[test]
+    fn a_failed_click_leaves_previous_dom_unmodified() {
+        let mut nodes = parse(
+            r#"
+            <p id=result>preservado</p>
+            <button id=run type=button>Rodar</button>
+            <script>
+              document.getElementById("run").onclick = () => {
+                document.getElementById("result").textContent = "parcial";
+                throw Error("stop");
+              };
+            </script>
+        "#,
+        )
+        .unwrap();
+        assert!(execute(&mut nodes, &["run".into()]).is_err());
+        let text = render_text(&nodes);
+        assert!(text.contains("preservado"));
+        assert!(!text.contains("parcial"));
+    }
+}

@@ -13,7 +13,7 @@ pub enum ResourceKind {
     Png,
 }
 
-#[derive(Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Resource {
     pub kind: ResourceKind,
@@ -41,6 +41,7 @@ impl Bitmap {
 
 #[derive(Default)]
 pub struct Assets {
+    pub scripting: bool,
     pub styles: HashMap<String, String>,
     pub images: Vec<Bitmap>,
     pub image_keys: HashMap<String, usize>,

@@ -58,6 +58,7 @@ pub struct Page {
     pub images: Vec<Bitmap>,
     pub forms: Vec<Form>,
     pub controls: Vec<Control>,
+    pub javascript_failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -107,13 +108,16 @@ impl Page {
             && self.forms.iter().all(|form| form.action.len() <= 8192)
             && self.controls.len() <= MAX_CONTROLS
             && self.controls.iter().all(|control| {
-                control.form < self.forms.len()
-                    && [&control.name, &control.label, &control.value]
-                        .into_iter()
-                        .all(|value| {
-                            value.chars().count() <= forms::MAX_FORM_TEXT
-                                && !value.chars().any(char::is_control)
-                        })
+                (if control.kind == ControlKind::ScriptButton {
+                    forms::valid_script_id(&control.name)
+                } else {
+                    control.form < self.forms.len()
+                }) && [&control.name, &control.label, &control.value]
+                    .into_iter()
+                    .all(|value| {
+                        value.chars().count() <= forms::MAX_FORM_TEXT
+                            && !value.chars().any(char::is_control)
+                    })
             })
             && self.images.len() <= MAX_RESOURCES
             && self.images.iter().all(Bitmap::valid)
@@ -253,12 +257,14 @@ pub fn layout_with_assets(
             images: assets.images,
             forms: Vec::new(),
             controls: Vec::new(),
+            javascript_failed: false,
         },
         sheet: &sheet,
         image_keys: &assets.image_keys,
         measure,
         y: 0,
         form: None,
+        scripting: assets.scripting,
         ancestors: Vec::new(),
     };
     let mut line = Line::new(0, width.clamp(1, 8192));
@@ -303,6 +309,7 @@ struct Layout<'a, 'nodes, F> {
     measure: F,
     y: i32,
     form: Option<usize>,
+    scripting: bool,
     ancestors: Vec<Element<'nodes>>,
 }
 
@@ -384,6 +391,14 @@ impl<'nodes, F: FnMut(&str, u16) -> i32> Layout<'_, 'nodes, F> {
                         continue;
                     }
 
+                    if self.scripting
+                        && name == "button"
+                        && self.page.controls.len() < MAX_CONTROLS
+                        && let Some(control) = Control::script_button(attrs, children)
+                    {
+                        self.control(control, line);
+                        continue;
+                    }
                     if let Some(form) = self.form
                         && matches!(name.as_str(), "input" | "button")
                         && self.page.controls.len() < MAX_CONTROLS

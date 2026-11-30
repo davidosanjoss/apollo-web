@@ -14,6 +14,7 @@ pub struct Form {
 pub enum ControlKind {
     Text,
     Submit,
+    ScriptButton,
 }
 
 #[derive(Debug)]
@@ -27,6 +28,30 @@ pub struct Control {
 }
 
 impl Control {
+    pub(super) fn script_button(
+        attrs: &[(String, String)],
+        children: &[crate::Node],
+    ) -> Option<Self> {
+        let id = attr(attrs, "id").filter(|id| valid_script_id(id))?;
+        if !attr(attrs, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("button"))
+            || attr(attrs, "disabled").is_some()
+        {
+            return None;
+        }
+        let label = clean(&crate::render_text(children));
+        Some(Self {
+            form: 0,
+            kind: ControlKind::ScriptButton,
+            name: id.to_owned(),
+            label: if label.is_empty() {
+                id.to_owned()
+            } else {
+                label
+            },
+            value: String::new(),
+        })
+    }
+
     pub(super) fn from_node(
         form: usize,
         tag: &str,
@@ -55,6 +80,7 @@ impl Control {
                 .unwrap_or(name)
                 .to_owned(),
             ControlKind::Submit if tag == "button" => crate::render_text(children),
+            ControlKind::ScriptButton => return None,
             ControlKind::Submit => attr(attrs, "value").unwrap_or("Enviar").to_owned(),
         };
         Some(Self {
@@ -73,4 +99,8 @@ fn clean(value: &str) -> String {
         .filter(|ch| !ch.is_control())
         .take(MAX_FORM_TEXT)
         .collect()
+}
+
+pub fn valid_script_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }

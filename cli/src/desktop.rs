@@ -35,13 +35,20 @@ pub fn run(path: &Path) -> Result<(), String> {
     run_browser(Browser::open(path)?, None)
 }
 
-pub fn run_url(address: &str, mode: network::Mode) -> Result<(), String> {
+pub fn run_url(address: &str, mode: network::Mode, scripting: bool) -> Result<(), String> {
     let url = mode.parse(address)?;
     let renderer = Renderer::new(&font_path()?)?;
-    if mode == network::Mode::Public {
+    if scripting && mode == network::Mode::Loopback {
+        renderer.audit_javascript()?;
+    } else if mode == network::Mode::Public {
         renderer.audit()?;
     }
-    let workspaces = Workspaces::new(url.clone(), renderer, mode)?;
+    let workspaces = Workspaces::new(
+        url.clone(),
+        renderer,
+        mode,
+        scripting && mode == network::Mode::Loopback,
+    )?;
     let initial = workspaces.browser(url, 0);
     run_browser(initial, Some(workspaces))
 }
@@ -321,6 +328,7 @@ impl Browser {
                 url,
                 renderer,
                 session,
+                scripting: false,
                 html: None,
                 history: Vec::new(),
                 future: Vec::new(),
@@ -376,6 +384,12 @@ impl Browser {
         let job = remote.job.take().expect("active job");
         match result {
             Ok(result) => {
+                if matches!(job.action, Action::Script) && result.page.javascript_failed {
+                    self.message = Some(
+                        "Clique JavaScript interrompido. A página anterior foi preservada.".into(),
+                    );
+                    return true;
+                }
                 if job.width != remote.width {
                     remote.start(job.action, result.url, Some(result.html));
                     return true;
@@ -398,13 +412,15 @@ impl Browser {
                             self.scroll = scroll;
                         }
                     }
-                    Action::Resize | Action::Reload | Action::Resume => {}
+                    Action::Script | Action::Resize | Action::Reload | Action::Resume => {}
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);
                 *page = result.page;
-                self.message = None;
-                if !matches!(job.action, Action::Resize) {
+                self.message = page
+                    .javascript_failed
+                    .then(|| "Script inline interrompido ou inválido.".into());
+                if !matches!(job.action, Action::Resize | Action::Script) {
                     self.reset_focus();
                 }
             }
@@ -439,6 +455,35 @@ impl Browser {
     fn reset_focus(&mut self) {
         self.focus = None;
         self.form_values.clear();
+    }
+
+    fn click_script(&mut self, id: &str, width: i32) -> Result<(), String> {
+        use apollo_engine::layout::forms::valid_script_id;
+        let remote = self
+            .remote
+            .as_mut()
+            .filter(|remote| remote.scripting)
+            .ok_or("JavaScript está disponível no modo window-js.")?;
+        if remote.job.is_some() || !valid_script_id(id) {
+            return Err("Clique JavaScript indisponível.".into());
+        }
+        let mut input = remote
+            .html
+            .as_deref()
+            .ok_or("Página indisponível.")?
+            .clone();
+        let clicks = input.clicks.as_mut().ok_or("Página sem JavaScript.")?;
+        if clicks.len() >= crate::javascript::MAX_CLICKS {
+            return Err("Limite de cliques alcançado. Use F5 para reiniciar a página.".into());
+        }
+        clicks.push(id.to_owned());
+        remote.width = width;
+        remote.start(
+            Action::Script,
+            remote.url.clone(),
+            Some(std::sync::Arc::new(input)),
+        );
+        Ok(())
     }
 
     fn submit_form(&mut self, page: &Page, index: usize, width: i32) -> Result<(), String> {
@@ -636,6 +681,7 @@ struct Remote {
     url: reqwest::Url,
     renderer: std::sync::Arc<Renderer>,
     session: std::sync::Arc<network::Session>,
+    scripting: bool,
     html: Option<std::sync::Arc<RenderInput>>,
     history: Vec<(reqwest::Url, i32)>,
     future: Vec<(reqwest::Url, i32)>,
@@ -651,6 +697,7 @@ enum Action {
     Reload,
     Resume,
     Resize,
+    Script,
 }
 
 struct Job {
@@ -674,6 +721,7 @@ impl Remote {
     ) {
         let renderer = self.renderer.clone();
         let session = self.session.clone();
+        let scripting = self.scripting;
         let width = self.width;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -685,7 +733,14 @@ impl Remote {
                         let (url, html) = session.fetch(url, matches!(action, Action::Reload))?;
                         let references = renderer.discover(&html)?;
                         let fetched = subresources::fetch(&session, &url, references);
-                        (url, std::sync::Arc::new(RenderInput { html, fetched }))
+                        (
+                            url,
+                            std::sync::Arc::new(RenderInput {
+                                html,
+                                fetched,
+                                clicks: scripting.then(Vec::new),
+                            }),
+                        )
                     }
                 };
                 let page = renderer.render(&html, width)?;
@@ -850,7 +905,7 @@ fn paint(
                 canvas.set_draw_color(SdlColor::RGB(55, 75, 118));
                 canvas.draw_rect(rect)?;
                 let value = browser.form_values.get(control).unwrap_or(&field.value);
-                let value = if field.kind == ControlKind::Submit || value.is_empty() {
+                let value = if field.kind != ControlKind::Text || value.is_empty() {
                     &field.label
                 } else {
                     value
