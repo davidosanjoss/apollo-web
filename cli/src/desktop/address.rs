@@ -350,7 +350,13 @@ fn destination(mode: Mode, input: &str) -> Result<String, String> {
     if input.is_empty() {
         return Err("Digite um endereço ou termo de busca.".into());
     }
-    if mode != Mode::Public || input.contains("://") {
+    if mode != Mode::Public {
+        if !input.contains("://") {
+            return Err("Para pesquisar na internet, inicie o Apollo com window-web.".into());
+        }
+        return Ok(input.into());
+    }
+    if input.contains("://") {
         return Ok(input.into());
     }
     let authority = input.split(['/', '?', '#']).next().unwrap_or_default();
@@ -391,7 +397,15 @@ mod tests {
             url.query_pairs().collect::<Vec<_>>(),
             [("q".into(), input.into())]
         );
-        assert_eq!(destination(Mode::Loopback, input).unwrap(), input);
+        assert!(
+            destination(Mode::Loopback, input)
+                .unwrap_err()
+                .contains("window-web")
+        );
+        assert_eq!(
+            destination(Mode::Loopback, "http://127.0.0.1/").unwrap(),
+            "http://127.0.0.1/"
+        );
         assert_eq!(
             destination(Mode::Public, "example.com:443/path").unwrap(),
             "https://example.com:443/path"

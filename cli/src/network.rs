@@ -2,6 +2,7 @@ mod blocklist;
 
 use crate::cache::Cache;
 use apollo_engine::MAX_INPUT_BYTES;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub(crate) use blocklist::Blocklist;
 use reqwest::{
     Url,
@@ -58,7 +59,7 @@ impl Mode {
         };
         if !allowed {
             return Err(match self {
-                Self::Loopback => "Use HTTP ou HTTPS com um endereço IP de loopback.",
+                Self::Loopback => "Use um IP de loopback neste modo. Para abrir sites públicos, inicie com window-web.",
                 Self::Public => "Use HTTPS em um domínio público na porta 443.",
             }
             .into());
@@ -71,8 +72,29 @@ impl Mode {
         if self == Self::Loopback {
             return self.resolve(base, target);
         }
-        let url = base.join(target).map_err(|error| error.to_string())?;
-        self.parse(url.as_str())
+        let joined = base.join(target).map_err(|error| error.to_string())?;
+        let url = self.parse(joined.as_str())?;
+        if base.host_str() != Some("www.bing.com")
+            || base.path() != "/search"
+            || url.origin() != base.origin()
+            || url.path() != "/ck/a"
+        {
+            return Ok(url);
+        }
+
+        // Bing embeds the destination in clicked search results. Treat it like
+        // a direct link, through the same URL and DNS checks as other links.
+        let invalid = || "O resultado do Bing não contém um endereço válido.".to_owned();
+        let encoded = url
+            .query_pairs()
+            .find_map(|(name, value)| (name == "u").then_some(value))
+            .ok_or_else(invalid)?;
+        let encoded = encoded.strip_prefix("a1").ok_or_else(invalid)?;
+        let decoded = URL_SAFE_NO_PAD
+            .decode(encoded.trim_end_matches('='))
+            .map_err(|_| invalid())?;
+        let address = std::str::from_utf8(&decoded).map_err(|_| invalid())?;
+        self.parse(address)
     }
 
     pub fn resolve(self, base: &Url, target: &str) -> Result<Url, String> {
@@ -654,6 +676,48 @@ mod tests {
         assert!(fetch("small.js", 4).is_err());
         assert_eq!(fetch("ok.js", 64).unwrap(), b"accepted");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn clicked_bing_result_resolves_directly_without_loosening_redirect_policy() {
+        let mode = Mode::Public;
+        let bing = mode.parse("https://www.bing.com/search?q=rust").unwrap();
+        let result = |destination| {
+            format!(
+                "/ck/a?metadata=ignored&u=a1{}",
+                URL_SAFE_NO_PAD.encode(destination)
+            )
+        };
+        let link = result("https://rust-lang.org/");
+        assert_eq!(
+            mode.resolve_link(&bing, &link).unwrap().as_str(),
+            "https://rust-lang.org/"
+        );
+        assert_eq!(
+            mode.resolve(&bing, &link).unwrap().host_str(),
+            Some("www.bing.com")
+        );
+        assert!(mode.resolve(&bing, "https://rust-lang.org/").is_err());
+
+        for forbidden in [
+            "http://example.com/",
+            "https://127.0.0.1/",
+            "https://private.local/",
+            "https://user@example.com/",
+            "file:///etc/hosts",
+        ] {
+            assert!(
+                mode.resolve_link(&bing, &result(forbidden)).is_err(),
+                "{forbidden}"
+            );
+        }
+        assert!(mode.resolve_link(&bing, "/ck/a?u=a1__").is_err());
+
+        let outside = mode.parse("https://example.com/search").unwrap();
+        assert_eq!(
+            mode.resolve_link(&outside, &link).unwrap().host_str(),
+            Some("example.com")
+        );
     }
 
     #[test]

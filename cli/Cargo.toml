@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 apollo-engine = { path = "../engine" }
+base64 = { version = "0.22", optional = true }
 sdl2 = { version = "0.38", features = ["ttf", "use-pkgconfig"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "cookies"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -21,7 +22,7 @@ tokio = { version = "1", features = ["net"], optional = true }
 rquickjs = { version = "=0.15.0", features = ["loader"], optional = true }
 
 [features]
-desktop = ["dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "dep:png", "dep:tokio", "dep:rquickjs", "apollo-engine/serde"]
+desktop = ["dep:base64", "dep:sdl2", "dep:reqwest", "dep:serde_json", "dep:serde", "dep:sha2", "dep:tempfile", "dep:png", "dep:tokio", "dep:rquickjs", "apollo-engine/serde"]
 
 [dev-dependencies]
 rcgen = "0.14"

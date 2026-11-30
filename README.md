@@ -86,7 +86,7 @@ O diagnóstico da sandbox precisa passar antes de abrir a janela pública e veri
 
 Use **Voltar**, **Avançar** e **Recarregar** na barra do topo. Os atalhos são `Alt+←`, `Alt+→` e `F5`. Nos modos em rede, clique no campo de endereço ou use `Ctrl+L`. Pressione `Enter` para abrir e `Esc` para cancelar.
 
-No modo `window-web`, digite um domínio como `example.com` para abrir por HTTPS ou escreva palavras-chave para pesquisar no Bing. A consulta é enviada ao provedor somente ao confirmar com `Enter`. Nos modos `window-url` e `window-js`, o campo aceita endereços de loopback.
+No modo `window-web`, digite um domínio como `example.com` para abrir por HTTPS ou escreva palavras-chave para pesquisar no Bing. A consulta é enviada ao provedor somente ao confirmar com `Enter`. Ao clicar em um resultado, o Apollo abre diretamente o destino indicado pelo Bing. Nos modos `window-url` e `window-js`, o campo aceita endereços de loopback.
 
 ## JavaScript local com QuickJS-NG
 

@@ -19,6 +19,7 @@ name = "apollo-cli"
 version = "0.1.0-alpha.2"
 dependencies = [
  "apollo-engine",
+ "base64 0.22.1",
  "png",
  "rcgen",
  "reqwest",
