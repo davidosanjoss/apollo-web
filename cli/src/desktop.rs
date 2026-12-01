@@ -95,6 +95,26 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         for (index, tab) in tabs.iter_mut().enumerate() {
             let (updated, visit) = tab.poll();
             changed |= updated;
+            // A field the page focused opens for typing, as a click would.
+            if let Some(handle) = tab.browser.focus_field.take()
+                && index == active
+                && visit.is_none()
+                && let Some(control) =
+                    tab.page.controls.iter().position(|control| {
+                        control.handle == Some(handle) && control.kind.is_text()
+                    })
+                && address.field_value(control, Some(handle)).is_none()
+            {
+                tab.browser.focus = Some(Focus::Control(control));
+                address.activate(
+                    &mut tab.browser,
+                    &tab.page,
+                    Focus::Control(control),
+                    &video,
+                    width as i32,
+                );
+                changed = true;
+            }
             if let Some(url) = visit {
                 if index == active {
                     address.close_field(&video);
@@ -340,6 +360,8 @@ struct Browser {
     future: Vec<(PathBuf, i32)>,
     focus: Option<Focus>,
     form_values: HashMap<usize, String>,
+    /// A text field the page focused, by element handle, to open for typing.
+    focus_field: Option<u32>,
     scroll: i32,
     message: Option<String>,
     /// Informational status, such as a finished filter update. Errors win.
@@ -360,6 +382,7 @@ impl Browser {
             future: Vec::new(),
             focus: None,
             form_values: HashMap::new(),
+            focus_field: None,
             scroll: 0,
             message: None,
             notice: None,
@@ -385,6 +408,7 @@ impl Browser {
             future: Vec::new(),
             focus: None,
             form_values: HashMap::new(),
+            focus_field: None,
             scroll: 0,
             message: None,
             notice: None,
@@ -578,6 +602,9 @@ impl Browser {
                     && effects.url.is_none();
                 if let Some(y) = effects.scroll {
                     self.scroll = y;
+                }
+                if let Some(handle) = effects.focus.take() {
+                    self.focus_field = Some(handle);
                 }
                 let remote = self.remote.as_mut().expect("network tab");
                 let commands = std::mem::take(&mut effects.sockets);
@@ -1451,6 +1478,7 @@ impl Remote {
                         effects.storage = more.storage;
                         effects.errors.extend(more.errors);
                         effects.sockets.extend(more.sockets);
+                        effects.focus = more.focus.or(effects.focus);
                     }
                     session.store_script_data(&url, &effects.cookies, &effects.storage);
                 }

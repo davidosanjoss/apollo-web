@@ -1039,3 +1039,29 @@ fn dom_parser_returns_real_documents_and_elements_expose_named_node_map() {
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(render_text(&nodes), "true|body|hi|true|1|true|t");
 }
+
+#[test]
+fn clicks_on_field_decorations_focus_the_field_and_ask_the_browser_to_edit_it() {
+    let (mut nodes, session) = start(
+        r#"
+        <div class=field><div class=outline id=outline>moldura</div><input id=email type=email></div>
+        <div><a href=/x>link</a><span id=lonely>texto</span><input type=text></div>
+    "#,
+    );
+    session.take_effects();
+    let handle_of = |id: &str| session.shared.document.borrow().by_id(id).unwrap();
+    let click = |nodes: &mut Vec<Node>, handle: u32| {
+        session
+            .task(nodes, |scripts| scripts.call("click", handle, 2, 2))
+            .unwrap();
+        let effects = session.take_effects();
+        assert!(effects.errors.is_empty(), "{:?}", effects.errors);
+        effects.focus
+    };
+    assert_eq!(
+        click(&mut nodes, handle_of("outline")),
+        Some(handle_of("email"))
+    );
+    // A group with a link keeps clicks to itself.
+    assert_eq!(click(&mut nodes, handle_of("lonely")), None);
+}

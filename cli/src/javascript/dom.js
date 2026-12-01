@@ -1006,7 +1006,13 @@
         scrollTo() {}
         scrollBy() {}
         focus() {
-            if (!this.isConnected || activeElement === this) return;
+            if (!this.isConnected) return;
+            // A text field the page focuses, as decorated fields do on click,
+            // becomes the one the user types into, even if already focused.
+            const editable = this.localName === "textarea"
+                || (this.localName === "input" && ["", "text", "search", "email", "tel", "url", "number", "password"].includes(this.type));
+            if (editable && !this.disabled) native.effect("focus", String(this[HANDLE]));
+            if (activeElement === this) return;
             const previous = activeElement && activeElement.isConnected ? activeElement : null;
             activeElement = this;
             if (previous) {
@@ -2000,6 +2006,21 @@
     let adoptedSheets = [];
     function syncAdopted() { native.setAdopted(adoptedSheets.map((sheet) => sheet._rules.join("\n")).join("\n")); }
     Object.assign(global, { CSSStyleSheet, CSSRule });
+
+    // Decorated text fields put the <input> over an outline drawn by other
+    // elements. Layout here stacks them instead, so a click on the outline
+    // goes to the one text field of the small group around it.
+    const FIELD_SELECTOR = "textarea, input:not([type]), input[type=text], input[type=email], input[type=password], input[type=search], input[type=tel], input[type=url], input[type=number]";
+    function fieldUnder(target) {
+        let node = target;
+        for (let depth = 0; node && node.localName !== "body" && depth < 4; depth++, node = node.parentElement) {
+            if (node.querySelector("a[href], button, select")) return null;
+            const fields = node.querySelectorAll(FIELD_SELECTOR);
+            if (fields.length === 1) return fields[0];
+            if (fields.length > 1) return null;
+        }
+        return null;
+    }
 
     // DOM traversal: NodeFilter, TreeWalker and NodeIterator.
     const NodeFilter = Object.freeze({
@@ -3836,7 +3857,7 @@
                 fire(target, "pointerdown", init, PointerEvent);
                 const down = fire(target, "mousedown", init, MouseEvent);
                 if (down) {
-                    const focusable = target.closest("input, textarea, select, button, a[href], [tabindex]");
+                    const focusable = target.closest("input, textarea, select, button, a[href], [tabindex]") ?? fieldUnder(target);
                     if (focusable && !focusable.disabled) focusable.focus();
                 }
                 fire(target, "pointerup", Object.assign({}, init, { buttons: 0 }), PointerEvent);

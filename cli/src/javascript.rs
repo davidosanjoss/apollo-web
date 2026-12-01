@@ -198,6 +198,9 @@ pub struct Effects {
     /// A POST form submission from a script or submit button.
     #[serde(default)]
     pub submit: Option<FormSubmission>,
+    /// A text field the page focused, which the browser opens for typing.
+    #[serde(default)]
+    pub focus: Option<u32>,
     /// `pushState`, `replaceState` and hash changes: the address shown.
     pub url: Option<String>,
     pub history: Option<i32>,
@@ -303,6 +306,7 @@ impl Shared {
             "history" => {
                 effects.history = value.parse().ok().filter(|delta: &i32| delta.abs() <= 64)
             }
+            "focus" => effects.focus = value.parse().ok(),
             "scroll" => {
                 effects.scroll = value
                     .parse()
