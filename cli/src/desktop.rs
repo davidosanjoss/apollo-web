@@ -1748,8 +1748,18 @@ fn paint(
                 canvas.fill_rect(rect)?;
                 canvas.set_draw_color(SdlColor::RGB(55, 75, 118));
                 canvas.draw_rect(rect)?;
-                let raw = address
-                    .field_value(*control, field.handle)
+                let editing = address.field_value(*control, field.handle);
+                if editing.is_some() {
+                    // Focus ring for the field being typed into.
+                    canvas.set_draw_color(SdlColor::RGB(30, 90, 200));
+                    canvas.draw_rect(Rect::new(
+                        bounds.x - 1,
+                        y - 1,
+                        bounds.width as u32 + 2,
+                        bounds.height as u32 + 2,
+                    ))?;
+                }
+                let raw = editing
                     .or_else(|| browser.form_values.get(control).map(String::as_str))
                     .unwrap_or(&field.value);
                 let masked;
@@ -1765,10 +1775,32 @@ fn paint(
                 } else {
                     (field.label.as_str(), false)
                 };
-                let label: String = shown
-                    .chars()
-                    .take((bounds.width / 9 - 1).max(0) as usize)
-                    .collect();
+                // While typing, the end of the text stays in view.
+                let room = (bounds.width / 9 - 1).max(0) as usize;
+                let count = shown.chars().count();
+                let label: String = if editing.is_some() && !placeholder && count > room {
+                    shown.chars().skip(count - room).collect()
+                } else {
+                    shown.chars().take(room).collect()
+                };
+                if editing.is_some() {
+                    let offset = if placeholder || label.is_empty() {
+                        0
+                    } else {
+                        fonts
+                            .get(14)?
+                            .size_of(&label)
+                            .map_err(|error| error.to_string())?
+                            .0 as i32
+                    };
+                    canvas.set_draw_color(SdlColor::RGB(28, 33, 39));
+                    canvas.fill_rect(Rect::new(
+                        bounds.x + 5 + offset,
+                        y + ((bounds.height - 18) / 2).max(2),
+                        1,
+                        18,
+                    ))?;
+                }
                 if !label.is_empty() {
                     text(
                         canvas,

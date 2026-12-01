@@ -75,7 +75,6 @@ struct Edit {
     value: String,
     field: Option<usize>,
     handle: Option<u32>,
-    secret: bool,
     dirty: bool,
     replace: bool,
     error: Option<String>,
@@ -116,7 +115,6 @@ impl AddressBar {
                 value: url,
                 field: None,
                 handle: None,
-                secret: false,
                 dirty: false,
                 replace: true,
                 error: None,
@@ -251,7 +249,6 @@ impl AddressBar {
                         value,
                         field: Some(index),
                         handle: field.handle,
-                        secret: field.kind == ControlKind::Password,
                         dirty: false,
                         replace,
                         error: None,
@@ -305,7 +302,10 @@ impl AddressBar {
         }
         if width > FIELD_X as u32 + 16 {
             let field = Rect::new(FIELD_X, 6, width - FIELD_X as u32 - 8, 28);
-            canvas.set_draw_color(if self.edit.as_ref().is_some_and(|edit| edit.replace) {
+            // A page field being edited draws in the page; the bar keeps
+            // showing the address.
+            let edit = self.edit.as_ref().filter(|edit| edit.field.is_none());
+            canvas.set_draw_color(if edit.is_some_and(|edit| edit.replace) {
                 SdlColor::RGB(211, 228, 250)
             } else {
                 SdlColor::RGB(255, 255, 255)
@@ -313,15 +313,12 @@ impl AddressBar {
             canvas.fill_rect(field)?;
             canvas.set_draw_color(SdlColor::RGB(186, 201, 220));
             canvas.draw_rect(field)?;
-            let value = match (&self.edit, &browser.remote) {
-                (Some(edit), _) if edit.secret => {
-                    std::borrow::Cow::Owned("•".repeat(edit.value.chars().count()))
-                }
+            let value = match (edit, &browser.remote) {
                 (Some(edit), _) => std::borrow::Cow::Borrowed(edit.value.as_str()),
                 (None, Some(remote)) => std::borrow::Cow::Borrowed(remote.url.as_str()),
                 (None, None) => browser.path.to_string_lossy(),
             };
-            let typing = self.edit.as_ref().is_some_and(|edit| !edit.replace);
+            let typing = edit.is_some_and(|edit| !edit.replace);
             let available = field.width() - 16;
             let shown: String = if typing {
                 let mut start = value.len();
@@ -529,7 +526,6 @@ mod tests {
             value: "http://127.0.0.1/old".into(),
             field: None,
             handle: None,
-            secret: false,
             dirty: false,
             replace: true,
             error: Some("erro".into()),
