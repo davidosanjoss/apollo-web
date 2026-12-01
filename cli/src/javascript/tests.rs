@@ -657,3 +657,47 @@ fn canvas_2d_draws_into_a_bitmap_for_layout() {
     let html = format!("{nodes:?}");
     assert!(html.contains("\\u{1}canvas"), "{html}");
 }
+
+#[test]
+fn workers_run_in_their_own_scope_and_exchange_cloned_messages() {
+    let (mut nodes, session) = start(
+        r#"
+        <span id=result></span>
+        <script>
+            const code = `
+                var hidden = typeof window + "," + typeof document + "," + (self === globalThis);
+                onmessage = (event) => {
+                    const { numbers, when, map } = event.data;
+                    postMessage({ sum: numbers.reduce((a, b) => a + b, 0), kind: numbers.constructor.name,
+                        year: when.getFullYear(), size: map.size, hidden });
+                };`;
+            const worker = new Worker(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+            worker.onmessage = (event) => {
+                const data = event.data;
+                document.getElementById("result").textContent =
+                    [data.sum, data.kind, data.year, data.size, data.hidden, typeof hidden].join(" ");
+                worker.terminate();
+            };
+            worker.postMessage({ numbers: new Float64Array([1, 2, 3.5]), when: new Date(2020, 1, 1), map: new Map([[1, 2]]) });
+            let cloneError = "";
+            try { structuredClone({ f() {} }); } catch (error) { cloneError = error.name; }
+            document.body.setAttribute("data-clone", cloneError);
+        </script>
+    "#,
+    );
+    for step in 1..=5 {
+        session
+            .run_due_timers(
+                &mut nodes,
+                Instant::now() + Duration::from_millis(step * 10),
+            )
+            .unwrap();
+    }
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        render_text(&nodes),
+        "6.5 Float64Array 2020 1 undefined,undefined,true undefined"
+    );
+    assert!(format!("{nodes:?}").contains("DataCloneError"));
+}

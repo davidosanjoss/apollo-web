@@ -109,9 +109,11 @@ Os timers rodam só na aba ativa, no máximo dez vezes por segundo, e `requestAn
 
 A [demonstração de seletores e módulos](fixtures/javascript-modules.html) encontra um elemento sem ID e muda sua classe e texto usando um módulo importado, e a [demonstração de temporizadores](fixtures/javascript-timers.html) usa `setTimeout` e `clearTimeout`. Abra-as com `window-js http://127.0.0.1:8765/javascript-modules.html` e `window-js http://127.0.0.1:8765/javascript-timers.html`.
 
+`Worker` roda o script do worker (mesma origem, `blob:` ou `data:`) num escopo próprio, em que `self` é o escopo do worker e `window` e `document` não existem. Ele divide a thread com a página e os mesmos limites de tempo. As mensagens passam por `structuredClone`, que copia typed arrays, `Map`, `Set`, `Date` e ciclos, e `terminate()` para as mensagens e os timers do worker. `importScripts` aceita só `blob:` e `data:`.
+
 `<canvas>` tem contexto 2D: caminhos, retângulos, arcos e curvas, transformações, `save`/`restore`, `globalAlpha`, `getImageData`/`putImageData` e `toDataURL` em PNG. O desenho é feito com tiny-skia dentro do renderizador isolado, até 4096 px por lado e 8 milhões de pixels por página. `fillText` não desenha, gradientes usam a cor do meio e `drawImage` só copia outro canvas.
 
-Ficam de fora: conteúdo de `iframe` (o frame existe para os scripts, mas nunca carrega), Workers, WebSocket, texto e imagens desenhados em `canvas`, WebGL, áudio e vídeo, `XMLHttpRequest` síncrono, Shadow DOM, edição de texto por script e animações CSS. O QuickJS é um interpretador, mais lento que os motores de Chrome e Firefox em páginas com muito código.
+Ficam de fora: conteúdo de `iframe` (o frame existe para os scripts, mas nunca carrega), WebSocket, texto e imagens desenhados em `canvas`, Workers de módulo e paralelismo real, WebGL, áudio e vídeo, `XMLHttpRequest` síncrono, Shadow DOM, edição de texto por script e animações CSS. O QuickJS é um interpretador, mais lento que os motores de Chrome e Firefox em páginas com muito código.
 
 ## Escudo de anúncios e rastreadores
 

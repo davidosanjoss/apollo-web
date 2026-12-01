@@ -1718,8 +1718,12 @@
         }
         static canParse(input, base) { return parseURL(input, base) != null; }
         static parse(input, base) { try { return new URL(input, base); } catch (_) { return null; } }
-        static createObjectURL() { return "blob:null/" + Math.random().toString(16).slice(2); }
-        static revokeObjectURL() {}
+        static createObjectURL(object) {
+            const url = `blob:${location.origin}/${crypto.randomUUID()}`;
+            if (object instanceof Blob && blobURLs.size < 1024) blobURLs.set(url, object);
+            return url;
+        }
+        static revokeObjectURL(url) { blobURLs.delete(String(url)); }
         _field(name) { return this._parts[URL_FIELDS.indexOf(name)]; }
         _rebuild(changes) {
             const current = Object.fromEntries(URL_FIELDS.map((name) => [name, this._field(name)]));
@@ -2611,8 +2615,206 @@
         postMessage() {}
         close() {}
     }
+    // The structured clone algorithm, for postMessage and structuredClone.
+    function cloneValue(value, seen = new Map()) {
+        if (typeof value === "function" || typeof value === "symbol") throw new DOMException("Valor não clonável.", "DataCloneError");
+        if (value === null || typeof value !== "object") return value;
+        if (seen.has(value)) return seen.get(value);
+        if (value instanceof Node || value instanceof EventTarget || value === global) throw new DOMException("Valor não clonável.", "DataCloneError");
+        let copy;
+        if (value instanceof Date) copy = new Date(value.getTime());
+        else if (value instanceof RegExp) copy = new RegExp(value.source, value.flags);
+        else if (value instanceof ArrayBuffer) copy = value.slice(0);
+        else if (value instanceof DataView) copy = new DataView(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+        else if (ArrayBuffer.isView(value)) copy = new value.constructor(value);
+        else if (value instanceof Blob || value instanceof ImageData) copy = value;
+        else if (value instanceof Boolean || value instanceof Number || value instanceof String) copy = Object(value.valueOf());
+        else if (value instanceof Error) {
+            copy = new ({ EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[value.name] ?? Error)(value.message);
+        }
+        if (copy !== undefined) {
+            seen.set(value, copy);
+            return copy;
+        }
+        if (value instanceof Map) {
+            copy = new Map();
+            seen.set(value, copy);
+            for (const [key, item] of value) copy.set(cloneValue(key, seen), cloneValue(item, seen));
+            return copy;
+        }
+        if (value instanceof Set) {
+            copy = new Set();
+            seen.set(value, copy);
+            for (const item of value) copy.add(cloneValue(item, seen));
+            return copy;
+        }
+        copy = Array.isArray(value) ? new Array(value.length) : {};
+        seen.set(value, copy);
+        for (const key of Object.keys(value)) copy[key] = cloneValue(value[key], seen);
+        return copy;
+    }
+
+    // Workers share the page's thread: each runs in a function scope whose
+    // parameters shadow `self`, `window`, `document` and the messaging
+    // globals, so the code sees a worker environment. Messages are cloned
+    // and delivered as tasks; terminate() stops them and the worker's timers.
+    const blobURLs = new Map();
+    function dataURLText(url) {
+        const comma = url.indexOf(",");
+        if (comma < 0) return null;
+        const meta = url.slice(5, comma), body = url.slice(comma + 1);
+        try {
+            if (/;base64$/i.test(meta)) return encoder.decode(Uint8Array.from(atob(body), (ch) => ch.charCodeAt(0)));
+            return decodeURIComponent(body);
+        } catch (_) {
+            return null;
+        }
+    }
+    function scriptText(url) {
+        if (url.startsWith("blob:")) return blobURLs.get(url)?._text ?? null;
+        if (/^data:/i.test(url)) return dataURLText(url);
+        return undefined;
+    }
+    const SHADOWED = ["window", "document", "parent", "top", "frames", "opener", "localStorage", "sessionStorage", "requestAnimationFrame", "cancelAnimationFrame", "alert", "confirm", "prompt"];
+    class WorkerScope extends EventTarget {
+        constructor(worker, href, name) {
+            super();
+            this._worker = worker;
+            this._closed = false;
+            this._timers = new Set();
+            this._handlers = () => [null, null];
+            this.onmessage = null;
+            this.onerror = null;
+            this.name = String(name ?? "");
+            const parts = new URL(href.startsWith("blob:") || /^data:/i.test(href) ? location.href : href);
+            this.location = Object.freeze({ href, origin: location.origin, protocol: parts.protocol, host: parts.host, hostname: parts.hostname, port: parts.port, pathname: parts.pathname, search: parts.search, hash: parts.hash, toString: () => href });
+            this.navigator = navigator;
+        }
+        postMessage(data) {
+            if (this._closed) return;
+            const copy = cloneValue(data);
+            this._later(() => this._worker._receive(copy));
+        }
+        close() {
+            this._closed = true;
+            for (const [id, interval] of this._timers) (interval ? clearInterval : clearTimeout)(id);
+            this._timers.clear();
+        }
+        importScripts(...urls) {
+            for (const url of urls) {
+                const text = scriptText(resolveURL(String(url)));
+                if (typeof text !== "string") throw new DOMException("importScripts só aceita blob: e data: nesta versão.", "NetworkError");
+                this._evaluate(text);
+            }
+        }
+        _later(callback) { if (!this._closed) setTimeout(() => { if (!this._closed) callback(); }, 0); }
+        _globals() {
+            const scope = this;
+            // Timers the worker sets are tracked so terminate() can stop them.
+            const timer = (interval) => (callback, delay, ...args) => {
+                if (scope._closed || scope._timers.size >= 4096) return 0;
+                const entry = [0, interval];
+                entry[0] = (interval ? setInterval : setTimeout)((...values) => {
+                    if (!interval) scope._timers.delete(entry);
+                    if (!scope._closed && typeof callback === "function") Reflect.apply(callback, scope, values);
+                }, delay, ...args);
+                scope._timers.add(entry);
+                return entry[0];
+            };
+            const values = {
+                self: scope, globalThis: scope, postMessage: scope.postMessage.bind(scope), close: scope.close.bind(scope),
+                importScripts: scope.importScripts.bind(scope), addEventListener: scope.addEventListener.bind(scope),
+                removeEventListener: scope.removeEventListener.bind(scope), dispatchEvent: scope.dispatchEvent.bind(scope),
+                setTimeout: timer(false), setInterval: timer(true), location: scope.location, name: scope.name,
+                onmessage: null, onerror: null,
+            };
+            for (const name of SHADOWED) values[name] = undefined;
+            return values;
+        }
+        _evaluate(source) {
+            const globals = this._globals();
+            const names = Object.keys(globals);
+            const run = new Function(...names, `${source}\n;return function () { return [typeof onmessage === "function" ? onmessage : null, typeof onerror === "function" ? onerror : null]; };`);
+            const handlers = Reflect.apply(run, this, names.map((name) => globals[name]));
+            const previous = this._handlers;
+            this._handlers = () => {
+                const [message, error] = handlers();
+                const [oldMessage, oldError] = previous();
+                return [message ?? oldMessage, error ?? oldError];
+            };
+        }
+        _run(source) {
+            try {
+                this._evaluate(source);
+            } catch (error) {
+                report(error);
+                this._worker._error(error);
+            }
+        }
+        _receive(data) {
+            if (this._closed) return;
+            const event = new MessageEvent("message", { data });
+            this.dispatchEvent(event);
+            const handler = typeof this.onmessage === "function" ? this.onmessage : this._handlers()[0];
+            if (handler) {
+                try {
+                    Reflect.apply(handler, this, [event]);
+                } catch (error) {
+                    report(error);
+                    this._worker._error(error);
+                }
+            }
+        }
+    }
+    let workerCount = 0;
     class Worker extends EventTarget {
-        constructor() { super(); throw new DOMException("Workers indisponíveis.", "SecurityError"); }
+        constructor(url, options = {}) {
+            super();
+            if (options && options.type === "module") throw new DOMException("Workers de módulo indisponíveis.", "NotSupportedError");
+            if (workerCount >= 64) throw new DOMException("Workers demais nesta página.", "QuotaExceededError");
+            const href = resolveURL(String(url));
+            const local = href.startsWith("blob:") || /^data:/i.test(href);
+            if (!local && new URL(href).origin !== location.origin) throw new DOMException("Worker de outra origem.", "SecurityError");
+            workerCount++;
+            this.onmessage = null;
+            this.onerror = null;
+            this.onmessageerror = null;
+            this._scope = new WorkerScope(this, href, options?.name);
+            this._queue = [];
+            this._started = false;
+            const start = (source) => {
+                if (this._scope._closed) return;
+                this._scope._run(source);
+                this._started = true;
+                for (const data of this._queue.splice(0)) this._scope._later(() => this._scope._receive(data));
+            };
+            const text = scriptText(href);
+            if (typeof text === "string") setTimeout(() => start(text), 0);
+            else if (text === null) setTimeout(() => this._error(new DOMException("Script do worker indisponível.", "NetworkError")), 0);
+            else if (!request({ kind: "script", url: href }, {
+                done: (response) => {
+                    if (response.error || response.body == null) this._error(new DOMException("Script do worker indisponível.", "NetworkError"));
+                    else start(response.body);
+                },
+            })) setTimeout(() => this._error(new DOMException("Script do worker indisponível.", "NetworkError")), 0);
+        }
+        postMessage(data) {
+            if (this._scope._closed) return;
+            const copy = cloneValue(data);
+            if (this._started) this._scope._later(() => this._scope._receive(copy));
+            else if (this._queue.length < 4096) this._queue.push(copy);
+        }
+        terminate() { this._scope.close(); this._queue = []; }
+        _receive(data) {
+            const event = new MessageEvent("message", { data });
+            this.dispatchEvent(event);
+            if (typeof this.onmessage === "function") guard(this.onmessage, this, [event]);
+        }
+        _error(error) {
+            const event = new ErrorEvent("error", { message: String(error?.message ?? error), error });
+            this.dispatchEvent(event);
+            if (typeof this.onerror === "function") guard(this.onerror, this, [event]);
+        }
     }
     class WebSocket extends EventTarget {
         constructor() { super(); throw new DOMException("WebSocket indisponível.", "SecurityError"); }
@@ -2668,7 +2870,7 @@
             if (typeof callback !== "function") throw new TypeError("Callback inválido.");
             microtask(() => guard(callback, global, []));
         },
-        structuredClone: (value) => value === undefined ? undefined : JSON.parse(JSON.stringify(value)),
+        structuredClone: (value) => cloneValue(value),
         getComputedStyle,
         matchMedia,
         getSelection: () => ({ rangeCount: 0, toString: () => "", removeAllRanges() {}, addRange() {}, getRangeAt() { return document.createRange(); } }),
