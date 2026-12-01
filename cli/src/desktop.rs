@@ -395,6 +395,7 @@ impl Browser {
                 pending_click: None,
                 protect: true,
                 blocked: network::Blocked::default(),
+                sockets: network::sockets::Hub::default(),
             }),
         }
     }
@@ -478,6 +479,7 @@ impl Browser {
                 if matches!(job.action, Action::Script) && result.failed && !result.scripting {
                     remote.timer_due = None;
                     remote.live = None;
+                    remote.sockets.close_all();
                     self.message =
                         Some("JavaScript interrompido nesta página. Use F5 para reiniciar.".into());
                     return true;
@@ -528,6 +530,7 @@ impl Browser {
                     self.notice = None;
                     remote.sent_scroll = self.scroll;
                     remote.pending_click = None;
+                    remote.sockets.close_all();
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);
@@ -546,7 +549,7 @@ impl Browser {
                 if navigation {
                     self.reset_focus();
                 }
-                let effects = result.effects;
+                let mut effects = result.effects;
                 let quiet = !navigation
                     && !page_changed
                     && self.message.is_none()
@@ -556,6 +559,16 @@ impl Browser {
                     self.scroll = y;
                 }
                 let remote = self.remote.as_mut().expect("network tab");
+                let commands = std::mem::take(&mut effects.sockets);
+                if !commands.is_empty() && remote.scripting {
+                    let blocked = remote.sockets.apply(
+                        commands,
+                        &remote.session,
+                        &remote.url,
+                        remote.protect,
+                    );
+                    remote.blocked.merge(blocked);
+                }
                 if let Some(address) = effects.url
                     && let Ok(url) = remote.session.mode().parse(&address)
                     && url.origin() == remote.url.origin()
@@ -600,6 +613,7 @@ impl Browser {
             Err(error) => {
                 if remote.scripting && matches!(job.action, Action::Script | Action::Resize) {
                     remote.live = None;
+                    remote.sockets.close_all();
                     remote.timer_due = None;
                     self.message = Some(format!("{error} Use F5 para reiniciar."));
                 } else {
@@ -731,6 +745,9 @@ impl Browser {
         if remote.job.is_some() {
             return None;
         }
+        if remote.sockets.pending() {
+            return Some(0);
+        }
         let due = remote.timer_due?;
         Some(
             due.saturating_duration_since(Instant::now())
@@ -743,7 +760,25 @@ impl Browser {
         let Some(remote) = &mut self.remote else {
             return false;
         };
-        if remote.job.is_some() || remote.timer_due.is_none_or(|due| due > Instant::now()) {
+        if remote.job.is_some() {
+            return false;
+        }
+        // WebSocket events go first; timers wait for the next round.
+        if remote.sockets.pending()
+            && let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone())
+        {
+            let events = remote.sockets.take_events();
+            remote.width = width;
+            remote.start_job(
+                Action::Script,
+                remote.url.clone(),
+                Some(input),
+                Some(live),
+                Update::Sockets(events),
+            );
+            return true;
+        }
+        if remote.timer_due.is_none_or(|due| due > Instant::now()) {
             return false;
         }
         remote.timer_due = None;
@@ -1035,6 +1070,8 @@ struct Remote {
     /// Ad and tracker blocking for this tab. F12 pauses it until reenabled.
     protect: bool,
     blocked: network::Blocked,
+    /// The page's WebSockets, closed when it goes away.
+    sockets: network::sockets::Hub,
 }
 
 #[derive(Clone, Copy)]
@@ -1247,6 +1284,7 @@ impl Remote {
                         effects.cookies = more.cookies;
                         effects.storage = more.storage;
                         effects.errors.extend(more.errors);
+                        effects.sockets.extend(more.sockets);
                     }
                     session.store_script_data(&url, &effects.cookies, &effects.storage);
                 }

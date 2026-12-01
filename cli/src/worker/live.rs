@@ -55,6 +55,8 @@ pub enum Update {
     Timer,
     Scroll(i32),
     Network(Vec<NetResponse>),
+    /// WebSocket events from the browser process.
+    Sockets(Vec<crate::javascript::SocketEvent>),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -532,6 +534,7 @@ pub fn run() -> Result<(), String> {
             }),
             Update::ClickId(id) => session.click_id(&mut nodes, &id),
             Update::Timer => session.run_timers(&mut nodes),
+            Update::Sockets(events) => session.socket_events(&mut nodes, &events),
             Update::Scroll(y) => session.scroll(&mut nodes, y),
             Update::Network(mut responses) => {
                 for response in &mut responses {

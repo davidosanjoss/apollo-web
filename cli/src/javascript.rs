@@ -106,6 +106,76 @@ pub struct NetResponse {
     pub cors: bool,
 }
 
+/// What a page asks of its WebSockets, carried out by the browser process.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SocketCommand {
+    Open {
+        id: u32,
+        url: String,
+        protocols: Vec<String>,
+    },
+    Text {
+        id: u32,
+        data: String,
+    },
+    Binary {
+        id: u32,
+        #[serde(with = "apollo_engine::layout::assets::base64_bytes")]
+        data: Vec<u8>,
+    },
+    Close {
+        id: u32,
+        code: u16,
+        reason: String,
+    },
+}
+
+impl SocketCommand {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Open { url, protocols, .. } => {
+                url.len() <= 8192
+                    && protocols.len() <= 16
+                    && protocols.iter().all(|protocol| protocol.len() <= 128)
+            }
+            Self::Text { data, .. } => data.len() <= MAX_SOCKET_MESSAGE,
+            Self::Binary { data, .. } => data.len() <= MAX_SOCKET_MESSAGE,
+            Self::Close { reason, .. } => reason.len() <= 123,
+        }
+    }
+}
+
+/// What happened on a WebSocket, delivered to the page.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SocketEvent {
+    Open {
+        id: u32,
+        protocol: String,
+    },
+    Text {
+        id: u32,
+        data: String,
+    },
+    Binary {
+        id: u32,
+        #[serde(with = "apollo_engine::layout::assets::base64_bytes")]
+        data: Vec<u8>,
+    },
+    Error {
+        id: u32,
+        message: String,
+    },
+    Close {
+        id: u32,
+        code: u16,
+        reason: String,
+        clean: bool,
+    },
+}
+
+/// Largest WebSocket message either way.
+pub const MAX_SOCKET_MESSAGE: usize = 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StorageWrite {
     Set(String, String),
@@ -125,13 +195,17 @@ pub struct Effects {
     pub cookies: Vec<String>,
     pub storage: Vec<StorageWrite>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub sockets: Vec<SocketCommand>,
 }
 
 impl Effects {
     /// Bounds a reply from the renderer, which the browser does not trust.
     pub fn valid(&self) -> bool {
         let url = |value: &str| value.len() <= 8192;
-        self.requests.len() <= MAX_PENDING
+        self.sockets.len() <= 4096
+            && self.sockets.iter().all(SocketCommand::valid)
+            && self.requests.len() <= MAX_PENDING
             && self.requests.iter().all(|request| {
                 url(&request.url)
                     && request.key.as_deref().is_none_or(url)
@@ -209,6 +283,13 @@ impl Shared {
             }
             "cookie" if effects.cookies.len() < MAX_COOKIE_WRITES && value.len() <= 4096 => {
                 effects.cookies.push(value);
+            }
+            "socket" if effects.sockets.len() < 4096 => {
+                if let Ok(command) = serde_json::from_str::<SocketCommand>(&value)
+                    && command.valid()
+                {
+                    effects.sockets.push(command);
+                }
             }
             "storage" if effects.storage.len() < MAX_STORAGE_WRITES => {
                 let write = match serde_json::from_str::<Option<(String, Option<String>)>>(&value) {
@@ -938,6 +1019,32 @@ impl DocumentScripts {
 
     /// Delivers responses. Image and stylesheet bodies stay in the renderer;
     /// scripts receive the others as text.
+    /// Delivers WebSocket events to the page in one task.
+    pub fn socket_events(
+        &self,
+        nodes: &mut Vec<Node>,
+        events: &[SocketEvent],
+    ) -> Result<bool, String> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if events.is_empty() {
+            return Ok(false);
+        }
+        let payload: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                SocketEvent::Open { id, protocol } => serde_json::json!({ "id": id, "type": "open", "protocol": protocol }),
+                SocketEvent::Text { id, data } => serde_json::json!({ "id": id, "type": "text", "data": data }),
+                SocketEvent::Binary { id, data } => serde_json::json!({ "id": id, "type": "binary", "data": STANDARD.encode(data) }),
+                SocketEvent::Error { id, message } => serde_json::json!({ "id": id, "type": "error", "message": message }),
+                SocketEvent::Close { id, code, reason, clean } => serde_json::json!({ "id": id, "type": "close", "code": code, "reason": reason, "clean": clean }),
+            })
+            .collect();
+        let json = serde_json::to_string(&payload).unwrap_or_default();
+        Ok(self
+            .task(nodes, |session| session.call("sockets", json, 0, 0))?
+            .0)
+    }
+
     pub fn respond(
         &self,
         nodes: &mut Vec<Node>,

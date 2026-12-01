@@ -293,6 +293,16 @@
         "touchend", "transitionend", "animationend", "wheel", "readystatechange", "beforeunload", "unload",
         "pagehide", "pageshow", "popstate", "hashchange", "message", "online", "offline", "visibilitychange",
         "DOMContentLoaded", "loadend", "loadstart", "progress", "timeout"];
+    // Dispatches `event` and runs the `on<type>` property once: dispatch
+    // already runs it for the names above, so only other types are called
+    // here, such as WebSocket's open and close.
+    const handlerTypes = new Set(handlerNames);
+    function deliver(target, event) {
+        target.dispatchEvent(event);
+        if (handlerTypes.has(event.type)) return;
+        const handler = target["on" + event.type];
+        if (typeof handler === "function") guard(handler, target, [event]);
+    }
     function defineHandlers(prototype) {
         for (const name of handlerNames) {
             Object.defineProperty(prototype, "on" + name.toLowerCase(), {
@@ -2600,11 +2610,7 @@
             this.port1 = make();
             this.port2 = make();
             const link = (from, to) => {
-                from.postMessage = (data) => setTimeout(() => {
-                    const event = new MessageEvent("message", { data });
-                    to.dispatchEvent(event);
-                    if (typeof to.onmessage === "function") guard(to.onmessage, to, [event]);
-                }, 0);
+                from.postMessage = (data) => setTimeout(() => deliver(to, new MessageEvent("message", { data: cloneValue(data) })), 0);
             };
             link(this.port1, this.port2);
             link(this.port2, this.port1);
@@ -2754,8 +2760,10 @@
         _receive(data) {
             if (this._closed) return;
             const event = new MessageEvent("message", { data });
+            // `self.onmessage` runs during dispatch; a bare `onmessage = ...`
+            // in the worker code is a local the scope reads back.
             this.dispatchEvent(event);
-            const handler = typeof this.onmessage === "function" ? this.onmessage : this._handlers()[0];
+            const handler = typeof this.onmessage === "function" ? null : this._handlers()[0];
             if (handler) {
                 try {
                     Reflect.apply(handler, this, [event]);
@@ -2805,20 +2813,101 @@
             else if (this._queue.length < 4096) this._queue.push(copy);
         }
         terminate() { this._scope.close(); this._queue = []; }
-        _receive(data) {
-            const event = new MessageEvent("message", { data });
-            this.dispatchEvent(event);
-            if (typeof this.onmessage === "function") guard(this.onmessage, this, [event]);
-        }
-        _error(error) {
-            const event = new ErrorEvent("error", { message: String(error?.message ?? error), error });
-            this.dispatchEvent(event);
-            if (typeof this.onerror === "function") guard(this.onerror, this, [event]);
-        }
+        _receive(data) { deliver(this, new MessageEvent("message", { data })); }
+        _error(error) { deliver(this, new ErrorEvent("error", { message: String(error?.message ?? error), error })); }
+    }
+    // WebSockets run in the browser process, which applies the same rules
+    // as fetch; commands go out as effects and events come back as tasks.
+    const sockets = new Map();
+    let nextSocket = 1;
+    class CloseEvent extends Event {
+        constructor(type, init = {}) { super(type, init); this.code = init.code ?? 0; this.reason = init.reason ?? ""; this.wasClean = Boolean(init.wasClean); }
     }
     class WebSocket extends EventTarget {
-        constructor() { super(); throw new DOMException("WebSocket indisponível.", "SecurityError"); }
+        constructor(url, protocols = []) {
+            super();
+            let href;
+            try { href = new URL(String(url), location.href); } catch (_) { throw new DOMException("Endereço WebSocket inválido.", "SyntaxError"); }
+            if (href.protocol === "http:") href.protocol = "ws:";
+            if (href.protocol === "https:") href.protocol = "wss:";
+            if (!["ws:", "wss:"].includes(href.protocol) || href.hash) throw new DOMException("WebSocket exige ws: ou wss:.", "SyntaxError");
+            const list = (typeof protocols === "string" ? [protocols] : Array.from(protocols ?? [], String));
+            if (new Set(list).size !== list.length || list.some((item) => !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(item))) {
+                throw new DOMException("Subprotocolo inválido.", "SyntaxError");
+            }
+            this._id = nextSocket++;
+            this.url = href.href;
+            this.readyState = 0;
+            this.protocol = "";
+            this.extensions = "";
+            this.bufferedAmount = 0;
+            this.binaryType = "blob";
+            this.onopen = this.onmessage = this.onerror = this.onclose = null;
+            sockets.set(this._id, this);
+            native.effect("socket", JSON.stringify({ Open: { id: this._id, url: this.url, protocols: list } }));
+        }
+        send(data) {
+            if (this.readyState === 0) throw new DOMException("O WebSocket ainda está conectando.", "InvalidStateError");
+            if (this.readyState !== 1) return;
+            if (typeof data === "string") {
+                native.effect("socket", JSON.stringify({ Text: { id: this._id, data } }));
+                return;
+            }
+            let bytes;
+            if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+            else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+            else if (data instanceof Blob) bytes = encoder.encode(data._text);
+            else {
+                native.effect("socket", JSON.stringify({ Text: { id: this._id, data: String(data) } }));
+                return;
+            }
+            let binary = "";
+            for (const byte of bytes) binary += String.fromCharCode(byte);
+            native.effect("socket", JSON.stringify({ Binary: { id: this._id, data: btoa(binary) } }));
+        }
+        close(code, reason = "") {
+            if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) throw new DOMException("Código de fechamento inválido.", "InvalidAccessError");
+            if (encoder.encode(String(reason)).length > 123) throw new DOMException("Motivo longo demais.", "SyntaxError");
+            if (this.readyState >= 2) return;
+            this.readyState = 2;
+            native.effect("socket", JSON.stringify({ Close: { id: this._id, code: code ?? 1000, reason: String(reason) } }));
+        }
+        _fire(event) { deliver(this, event); }
+        _event(message) {
+            switch (message.type) {
+                case "open":
+                    if (this.readyState !== 0) return;
+                    this.readyState = 1;
+                    this.protocol = message.protocol ?? "";
+                    this._fire(new Event("open"));
+                    break;
+                case "text":
+                case "binary": {
+                    if (this.readyState !== 1) return;
+                    let data = message.data;
+                    if (message.type === "binary") {
+                        const bytes = Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0));
+                        data = this.binaryType === "arraybuffer" ? bytes.buffer : new Blob([bytes]);
+                    }
+                    this._fire(new MessageEvent("message", { data, origin: new URL(this.url).origin }));
+                    break;
+                }
+                case "error":
+                    if (message.message) native.effect("error", `WebSocket ${this.url}: ${message.message}`.slice(0, 2000));
+                    this._fire(new Event("error"));
+                    break;
+                case "close":
+                    if (this.readyState === 3) return;
+                    this.readyState = 3;
+                    sockets.delete(this._id);
+                    this._fire(new CloseEvent("close", { code: message.code, reason: message.reason, wasClean: message.clean }));
+                    break;
+            }
+        }
     }
+    Object.assign(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+    Object.assign(WebSocket.prototype, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+    global.CloseEvent = CloseEvent;
     class DOMParser {
         parseFromString(text) {
             const fragment = new DocumentFragment();
@@ -2936,6 +3025,9 @@
                 return "";
             case "timer":
                 for (const id of JSON.parse(argument)) fireTimer(id);
+                return "";
+            case "sockets":
+                for (const message of JSON.parse(argument)) sockets.get(message.id)?._event(message);
                 return "";
             case "response": {
                 for (const response of JSON.parse(argument)) {

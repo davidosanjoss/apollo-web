@@ -701,3 +701,87 @@ fn workers_run_in_their_own_scope_and_exchange_cloned_messages() {
     );
     assert!(format!("{nodes:?}").contains("DataCloneError"));
 }
+
+#[test]
+fn websocket_events_reach_the_page_once() {
+    let (mut nodes, session) = start(
+        r#"
+        <span id=result></span>
+        <script>
+            const out = document.getElementById("result");
+            const socket = new WebSocket("wss://example.com/live", "chat");
+            socket.onopen = () => { out.textContent += "[open " + socket.protocol + "]"; socket.send("oi"); };
+            socket.onmessage = (event) => { out.textContent += "[" + event.data + "]"; };
+            socket.onclose = (event) => { out.textContent += "[close " + event.code + "]"; };
+        </script>
+    "#,
+    );
+    let effects = session.take_effects();
+    assert!(
+        matches!(&effects.sockets[..], [SocketCommand::Open { id: 1, url, protocols }] if url == "wss://example.com/live" && protocols == &["chat"])
+    );
+    session
+        .socket_events(
+            &mut nodes,
+            &[
+                SocketEvent::Open {
+                    id: 1,
+                    protocol: "chat".into(),
+                },
+                SocketEvent::Text {
+                    id: 1,
+                    data: "a".into(),
+                },
+                SocketEvent::Close {
+                    id: 1,
+                    code: 1000,
+                    reason: String::new(),
+                    clean: true,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(render_text(&nodes), "[open chat][a][close 1000]");
+    assert!(
+        matches!(&session.take_effects().sockets[..], [SocketCommand::Text { data, .. }] if data == "oi")
+    );
+}
+
+#[test]
+fn message_handlers_run_once_per_message() {
+    let (mut nodes, session) = start(
+        r#"
+        <span id=result></span>
+        <script>
+            const out = document.getElementById("result");
+            const code = `
+                self.addEventListener("message", () => postMessage("L"));
+                self.onmessage = () => postMessage("P");
+                onmessage = () => postMessage("never");`;
+            const worker = new Worker("data:text/javascript," + encodeURIComponent(code));
+            worker.onmessage = (event) => { out.textContent += event.data; };
+            worker.addEventListener("message", () => { out.textContent += "+"; });
+            worker.postMessage(1);
+            const channel = new MessageChannel();
+            channel.port2.onmessage = (event) => { out.textContent += "C" + event.data; };
+            channel.port1.postMessage(7);
+        </script>
+    "#,
+    );
+    for step in 1..=6 {
+        session
+            .run_due_timers(
+                &mut nodes,
+                Instant::now() + Duration::from_millis(step * 10),
+            )
+            .unwrap();
+    }
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    let text = render_text(&nodes);
+    assert_eq!(text.matches("C7").count(), 1, "{text}");
+    assert_eq!(text.matches('L').count(), 1, "{text}");
+    assert_eq!(text.matches('P').count(), 1, "{text}");
+    assert_eq!(text.matches('+').count(), 2, "{text}");
+    assert!(!text.contains("never"), "{text}");
+}

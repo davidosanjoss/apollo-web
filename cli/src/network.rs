@@ -1,5 +1,6 @@
 mod blocklist;
 mod shield;
+pub mod sockets;
 
 use crate::cache::Cache;
 use crate::javascript::{NetRequest, NetResponse, RequestKind, StorageWrite};
@@ -364,6 +365,71 @@ impl Session {
         kind: apollo_engine::layout::assets::ResourceKind,
     ) -> Option<shield::Category> {
         self.shield.as_ref()?.check(url, origin, kind)
+    }
+
+    /// Checks a WebSocket address from `origin` like a script request: the
+    /// same URL rules as `fetch` (public HTTPS origins on port 443, or the
+    /// page origin in loopback mode), the user's blocklist, the shield, and
+    /// DNS answers limited to public addresses. Returns the `ws`/`wss` URL
+    /// and the addresses to connect to.
+    pub fn websocket_target(
+        &self,
+        origin: &Url,
+        address: &str,
+        protect: bool,
+        blocked: &mut Blocked,
+    ) -> Result<(Url, Vec<std::net::SocketAddr>), String> {
+        let joined = origin.join(address).map_err(|error| error.to_string())?;
+        let secure = match joined.scheme() {
+            "wss" | "https" => true,
+            "ws" | "http" => false,
+            _ => return Err("WebSocket exige ws: ou wss:.".into()),
+        };
+        let mut http = joined.clone();
+        http.set_scheme(if secure { "https" } else { "http" })
+            .map_err(|()| "Endereço WebSocket inválido.".to_owned())?;
+        let http = self.mode.subresource(origin, http.as_str())?;
+        self.blocklist.check(&http)?;
+        if protect
+            && let Some(category) = self
+                .shield
+                .as_ref()
+                .and_then(|shield| shield.check_type(&http, origin, "websocket"))
+        {
+            blocked.add(category);
+            return Err("Bloqueado pelo escudo.".into());
+        }
+        let host = http.host_str().ok_or("Endereço sem host.")?.to_owned();
+        let port = http.port_or_known_default().ok_or("Endereço sem porta.")?;
+        let addresses: Vec<std::net::SocketAddr> = match self.mode {
+            Mode::Loopback => {
+                let ip = host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| "Use um IP de loopback.".to_owned())?;
+                vec![std::net::SocketAddr::new(ip, port)]
+            }
+            Mode::Public => {
+                use std::net::ToSocketAddrs;
+                if !public_name(&host) {
+                    return Err("Domínio local bloqueado.".into());
+                }
+                // A trailing dot keeps the resolver from applying search suffixes.
+                (format!("{}.", host.trim_end_matches('.')), port)
+                    .to_socket_addrs()
+                    .map_err(|error| error.to_string())?
+                    .filter(|address| public_ip(address.ip()))
+                    .take(8)
+                    .collect()
+            }
+        };
+        if addresses.is_empty() {
+            return Err("Domínio sem endereço público permitido.".into());
+        }
+        let mut url = http;
+        url.set_scheme(if secure { "wss" } else { "ws" })
+            .map_err(|()| "Endereço WebSocket inválido.".to_owned())?;
+        Ok((url, addresses))
     }
 
     /// Element-hiding selectors for a page, from the shield's cosmetic rules.
@@ -1389,5 +1455,51 @@ mod tests {
         });
         assert!(fetch(address).is_err());
         assert!(server.join().unwrap().contains("UnknownCA"));
+    }
+}
+
+#[cfg(test)]
+mod websocket_tests {
+    use super::*;
+
+    #[test]
+    fn websocket_targets_follow_the_fetch_rules() {
+        let mut blocked = Blocked::default();
+        let loopback = Session::new(None, 0, 0).unwrap();
+        let page = Url::parse("http://127.0.0.1:8000/page").unwrap();
+        let (url, addresses) = loopback
+            .websocket_target(&page, "/live", false, &mut blocked)
+            .unwrap();
+        assert_eq!(url.as_str(), "ws://127.0.0.1:8000/live");
+        assert_eq!(addresses, ["127.0.0.1:8000".parse().unwrap()]);
+        for refused in [
+            "ws://127.0.0.1:9000/",
+            "ftp://127.0.0.1:8000/",
+            "ws://192.168.0.1:8000/",
+        ] {
+            assert!(
+                loopback
+                    .websocket_target(&page, refused, false, &mut blocked)
+                    .is_err(),
+                "{refused}"
+            );
+        }
+
+        let public = Session::with_mode(None, 0, 0, Mode::Public, Arc::default()).unwrap();
+        let page = Url::parse("https://example.com/").unwrap();
+        for refused in [
+            "ws://example.com/",
+            "wss://example.com:8443/",
+            "wss://printer.local/",
+            "wss://localhost/",
+            "wss://10.0.0.1/",
+        ] {
+            assert!(
+                public
+                    .websocket_target(&page, refused, false, &mut blocked)
+                    .is_err(),
+                "{refused}"
+            );
+        }
     }
 }
