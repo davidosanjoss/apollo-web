@@ -1214,11 +1214,265 @@
         elementClasses.set(tag, Class);
         global[name] = Class;
     }
+    // Canvas 2D: paths are built here in device space, applying the current
+    // transform, and Rust fills and strokes them with tiny-skia. Text is not
+    // rasterized; measureText estimates widths from the font size.
+    const contexts = new WeakMap();
+    function canvasSize(canvas) {
+        const read = (name, fallback) => {
+            const value = parseInt(canvas.getAttribute(name) ?? "", 10);
+            return Number.isFinite(value) && value >= 0 ? value : fallback;
+        };
+        return [read("width", 300), read("height", 150)];
+    }
+    function multiply([a, b, c, d, e, f], [a2, b2, c2, d2, e2, f2]) {
+        return [a * a2 + c * b2, b * a2 + d * b2, a * c2 + c * d2, b * c2 + d * d2, a * e2 + c * f2 + e, b * e2 + d * f2 + f];
+    }
+    class CanvasGradient {
+        constructor() { this._stops = []; }
+        addColorStop(offset, color) { this._stops.push([Number(offset), String(color)]); }
+    }
+    class CanvasPattern { setTransform() {} }
+    class ImageData {
+        constructor(dataOrWidth, width, height) {
+            if (typeof dataOrWidth === "number") {
+                this.width = dataOrWidth >>> 0;
+                this.height = width >>> 0;
+                this.data = new Uint8ClampedArray(this.width * this.height * 4);
+            } else {
+                this.data = dataOrWidth;
+                this.width = width >>> 0;
+                this.height = height ?? (dataOrWidth.length / 4 / this.width);
+            }
+        }
+    }
+    class Path2D {
+        constructor(path) { this._ops = path instanceof Path2D ? path._ops.slice() : []; }
+    }
+    for (const name of ["moveTo", "lineTo", "quadraticCurveTo", "bezierCurveTo", "arc", "arcTo", "ellipse", "rect", "roundRect", "closePath"]) {
+        Path2D.prototype[name] = function (...args) { this._ops.push([name, args]); };
+    }
+    class CanvasRenderingContext2D {
+        constructor(canvas) {
+            this.canvas = canvas;
+            this._size = [0, 0];
+            this._path = [];
+            this._start = null;
+            this._current = null;
+            this._stack = [];
+            this._state = {
+                transform: [1, 0, 0, 1, 0, 0], fillStyle: "#000000", strokeStyle: "#000000", lineWidth: 1, lineCap: "butt",
+                lineJoin: "miter", globalAlpha: 1, font: "10px sans-serif", textAlign: "start", textBaseline: "alphabetic",
+                globalCompositeOperation: "source-over", miterLimit: 10, shadowBlur: 0, shadowColor: "rgba(0, 0, 0, 0)",
+                shadowOffsetX: 0, shadowOffsetY: 0, lineDashOffset: 0, imageSmoothingEnabled: true, filter: "none", direction: "inherit",
+            };
+            this._dash = [];
+            this._ensure();
+        }
+        _ensure() {
+            const size = canvasSize(this.canvas);
+            if (size[0] !== this._size[0] || size[1] !== this._size[1]) {
+                this._size = size;
+                this._ready = size[0] > 0 && size[1] > 0 && native.canvasSize(this.canvas[HANDLE], size[0], size[1]);
+            }
+            return this._ready;
+        }
+        _point(x, y) {
+            const [a, b, c, d, e, f] = this._state.transform;
+            return [a * x + c * y + e, b * x + d * y + f];
+        }
+        _color(style) {
+            let value = style;
+            if (value instanceof CanvasGradient) value = value._stops.length ? value._stops[Math.floor(value._stops.length / 2)][1] : "transparent";
+            if (typeof value !== "string") return null;
+            const color = native.cssColor(value);
+            if (!color) return null;
+            return [color[0], color[1], color[2], color[3] * Math.min(1, Math.max(0, this._state.globalAlpha))];
+        }
+        _draw(mode, path, style, evenOdd) {
+            if (!this._ensure() || !path.length) return;
+            const color = mode === 2 ? [0, 0, 0, 1] : this._color(style);
+            if (!color || (mode !== 2 && color[3] <= 0)) return;
+            const [a, b, c, d] = this._state.transform;
+            const scale = Math.sqrt(Math.abs(a * d - b * c)) || 1;
+            const caps = { butt: 0, round: 1, square: 2 }, joins = { miter: 0, round: 1, bevel: 2 };
+            native.canvasDraw(this.canvas[HANDLE], mode, path, [
+                color[0], color[1], color[2], color[3], this._state.lineWidth * scale,
+                caps[this._state.lineCap] ?? 0, joins[this._state.lineJoin] ?? 0, evenOdd ? 1 : 0,
+            ]);
+        }
+        // State
+        save() { if (this._stack.length < 512) this._stack.push({ ...this._state, transform: this._state.transform.slice() }); }
+        restore() { if (this._stack.length) this._state = this._stack.pop(); }
+        reset() { this._stack = []; this._path = []; this._size = [0, 0]; this._ensure(); }
+        // Transforms
+        transform(a, b, c, d, e, f) { this._state.transform = multiply(this._state.transform, [a, b, c, d, e, f].map(Number)); }
+        setTransform(a = 1, b = 0, c = 0, d = 1, e = 0, f = 0) {
+            if (typeof a === "object" && a) ({ a = 1, b = 0, c = 0, d = 1, e = 0, f = 0 } = a);
+            this._state.transform = [a, b, c, d, e, f].map(Number);
+        }
+        resetTransform() { this._state.transform = [1, 0, 0, 1, 0, 0]; }
+        getTransform() { const [a, b, c, d, e, f] = this._state.transform; return { a, b, c, d, e, f, m11: a, m12: b, m21: c, m22: d, m41: e, m42: f, is2D: true }; }
+        translate(x, y) { this.transform(1, 0, 0, 1, x, y); }
+        scale(x, y) { this.transform(x, 0, 0, y, 0, 0); }
+        rotate(angle) { const cos = Math.cos(angle), sin = Math.sin(angle); this.transform(cos, sin, -sin, cos, 0, 0); }
+        // Paths
+        beginPath() { this._path = []; this._start = null; this._current = null; }
+        moveTo(x, y) { const [px, py] = this._point(+x, +y); this._path.push(0, px, py); this._start = this._current = [+x, +y]; }
+        lineTo(x, y) {
+            if (!this._current) return this.moveTo(x, y);
+            const [px, py] = this._point(+x, +y); this._path.push(1, px, py); this._current = [+x, +y];
+        }
+        quadraticCurveTo(cx, cy, x, y) {
+            if (!this._current) this.moveTo(cx, cy);
+            this._path.push(2, ...this._point(+cx, +cy), ...this._point(+x, +y)); this._current = [+x, +y];
+        }
+        bezierCurveTo(c1x, c1y, c2x, c2y, x, y) {
+            if (!this._current) this.moveTo(c1x, c1y);
+            this._path.push(3, ...this._point(+c1x, +c1y), ...this._point(+c2x, +c2y), ...this._point(+x, +y)); this._current = [+x, +y];
+        }
+        closePath() { if (this._current) { this._path.push(4); this._current = this._start; } }
+        rect(x, y, width, height) {
+            this.moveTo(x, y); this.lineTo(+x + +width, y); this.lineTo(+x + +width, +y + +height); this.lineTo(x, +y + +height); this.closePath();
+        }
+        roundRect(x, y, width, height) { this.rect(x, y, width, height); }
+        ellipse(x, y, rx, ry, rotation, start, end, counterclockwise = false) {
+            [x, y, rx, ry, rotation, start, end] = [x, y, rx, ry, rotation, start, end].map(Number);
+            if (![x, y, rx, ry, start, end].every(Number.isFinite) || rx < 0 || ry < 0) return;
+            let sweep = end - start;
+            const full = 2 * Math.PI;
+            if (!counterclockwise && sweep < 0) sweep = sweep % full + full;
+            if (counterclockwise && sweep > 0) sweep = sweep % full - full;
+            if (Math.abs(sweep) > full) sweep = Math.sign(sweep) * full;
+            const cos = Math.cos(rotation || 0), sin = Math.sin(rotation || 0);
+            const at = (angle) => {
+                const px = rx * Math.cos(angle), py = ry * Math.sin(angle);
+                return [x + px * cos - py * sin, y + px * sin + py * cos];
+            };
+            const derivative = (angle) => {
+                const px = -rx * Math.sin(angle), py = ry * Math.cos(angle);
+                return [px * cos - py * sin, px * sin + py * cos];
+            };
+            const first = at(start);
+            if (this._current) this.lineTo(...first); else this.moveTo(...first);
+            const segments = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2)));
+            const step = sweep / segments;
+            const k = 4 / 3 * Math.tan(step / 4);
+            let angle = start;
+            for (let index = 0; index < segments; index++) {
+                const next = angle + step;
+                const [x0, y0] = at(angle), [x1, y1] = at(next);
+                const [dx0, dy0] = derivative(angle), [dx1, dy1] = derivative(next);
+                this.bezierCurveTo(x0 + k * dx0, y0 + k * dy0, x1 - k * dx1, y1 - k * dy1, x1, y1);
+                angle = next;
+            }
+        }
+        arc(x, y, radius, start, end, counterclockwise = false) { this.ellipse(x, y, radius, radius, 0, start, end, counterclockwise); }
+        arcTo(x1, y1) { this.lineTo(x1, y1); }
+        _replay(path) {
+            const saved = [this._path, this._start, this._current];
+            this.beginPath();
+            for (const [name, args] of path._ops) this[name](...args);
+            const built = this._path;
+            [this._path, this._start, this._current] = saved;
+            return built;
+        }
+        fill(pathOrRule, rule) {
+            const path = pathOrRule instanceof Path2D ? this._replay(pathOrRule) : this._path;
+            const fillRule = pathOrRule instanceof Path2D ? rule : pathOrRule;
+            this._draw(0, path, this._state.fillStyle, fillRule === "evenodd");
+        }
+        stroke(path) { this._draw(1, path instanceof Path2D ? this._replay(path) : this._path, this._state.strokeStyle, false); }
+        clip() {}
+        isPointInPath() { return false; }
+        isPointInStroke() { return false; }
+        // Rectangles
+        _rectPath(x, y, width, height) {
+            const saved = [this._path, this._start, this._current];
+            this.beginPath(); this.rect(x, y, width, height);
+            const built = this._path;
+            [this._path, this._start, this._current] = saved;
+            return built;
+        }
+        fillRect(x, y, width, height) { this._draw(0, this._rectPath(x, y, width, height), this._state.fillStyle, false); }
+        strokeRect(x, y, width, height) { this._draw(1, this._rectPath(x, y, width, height), this._state.strokeStyle, false); }
+        clearRect(x, y, width, height) { this._draw(2, this._rectPath(x, y, width, height), null, false); }
+        // Styles
+        createLinearGradient() { return new CanvasGradient(); }
+        createRadialGradient() { return new CanvasGradient(); }
+        createConicGradient() { return new CanvasGradient(); }
+        createPattern() { return new CanvasPattern(); }
+        setLineDash(segments) { this._dash = Array.from(segments ?? [], Number); }
+        getLineDash() { return this._dash.slice(); }
+        // Text: measured, not drawn.
+        fillText() {}
+        strokeText() {}
+        measureText(text) {
+            const size = parseFloat(/(\d+(?:\.\d+)?)px/.exec(this._state.font)?.[1] ?? "10");
+            const width = String(text).length * size * 0.55;
+            return { width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width, actualBoundingBoxAscent: size * 0.8, actualBoundingBoxDescent: size * 0.2, fontBoundingBoxAscent: size * 0.8, fontBoundingBoxDescent: size * 0.2 };
+        }
+        // Pixels
+        createImageData(width, height) {
+            if (width instanceof ImageData) return new ImageData(width.width, width.height);
+            return new ImageData(Math.abs(width | 0), Math.abs(height | 0));
+        }
+        getImageData(x, y, width, height) {
+            width = Math.abs(width | 0); height = Math.abs(height | 0);
+            const image = new ImageData(width, height);
+            if (this._ensure()) {
+                const hex = native.canvasRead(this.canvas[HANDLE], x | 0, y | 0, width, height);
+                if (hex) image.data.set(fromHex(hex));
+            }
+            return image;
+        }
+        putImageData(image, x, y) {
+            if (!this._ensure() || !(image instanceof ImageData)) return;
+            native.canvasWrite(this.canvas[HANDLE], toHex(image.data), x | 0, y | 0, image.width);
+        }
+        drawImage(source, ...args) {
+            // Only other canvases are copied, pixel by pixel.
+            if (!(source instanceof global.HTMLCanvasElement) || !this._ensure()) return;
+            const context = contexts.get(source);
+            if (!context || !context._ensure()) return;
+            const [sw, sh] = context._size;
+            const [dx, dy] = args.length >= 2 ? [args.length >= 8 ? args[4] : args[0], args.length >= 8 ? args[5] : args[1]] : [0, 0];
+            const [tx, ty] = this._point(+dx, +dy);
+            this.putImageData(context.getImageData(0, 0, sw, sh), Math.round(tx), Math.round(ty));
+        }
+    }
+    const contextProperties = ["fillStyle", "strokeStyle", "lineWidth", "lineCap", "lineJoin", "globalAlpha", "font", "textAlign",
+        "textBaseline", "globalCompositeOperation", "miterLimit", "shadowBlur", "shadowColor", "shadowOffsetX", "shadowOffsetY",
+        "lineDashOffset", "imageSmoothingEnabled", "filter", "direction"];
+    for (const key of contextProperties) {
+        Object.defineProperty(CanvasRenderingContext2D.prototype, key, {
+            get() { return this._state[key]; },
+            set(value) { this._state[key] = key === "lineWidth" || key === "globalAlpha" ? (Number.isFinite(+value) && +value >= 0 ? +value : this._state[key]) : value; },
+            configurable: true,
+        });
+    }
     elementClass("HTMLCanvasElement", ["canvas"], [["width", "width", "number"], ["height", "height", "number"]], {
-        getContext() { return null; },
-        toDataURL() { return "data:,"; },
+        get width() { return canvasSize(this)[0]; },
+        set width(value) { this.setAttribute("width", String(Math.max(0, value | 0))); contexts.get(this)?._ensure(); },
+        get height() { return canvasSize(this)[1]; },
+        set height(value) { this.setAttribute("height", String(Math.max(0, value | 0))); contexts.get(this)?._ensure(); },
+        getContext(type) {
+            if (String(type) !== "2d") return null;
+            let context = contexts.get(this);
+            if (!context) {
+                context = new CanvasRenderingContext2D(this);
+                contexts.set(this, context);
+            }
+            return context;
+        },
+        toDataURL() {
+            const context = contexts.get(this);
+            const png = context?._ensure() ? native.canvasPng(this[HANDLE]) : null;
+            return png ? "data:image/png;base64," + png : "data:,";
+        },
         toBlob(callback) { setTimeout(() => callback(null), 0); },
     });
+    Object.assign(global, { CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D });
     elementClass("HTMLBodyElement", ["body"]);
     elementClass("HTMLHeadElement", ["head"]);
     elementClass("HTMLHtmlElement", ["html"]);

@@ -5,6 +5,7 @@
 //! cookies and storage writes. The browser process carries those out, with
 //! the shield and its own rules, and answers with new events.
 
+mod canvas;
 mod document;
 mod scripts;
 use document::Document;
@@ -171,6 +172,7 @@ struct Shared {
     /// left when the task's jobs finish is reported, as browsers do.
     rejections: RefCell<std::collections::HashMap<u32, String>>,
     next_rejection: Cell<u32>,
+    canvases: RefCell<canvas::Surfaces>,
 }
 
 impl Shared {
@@ -509,6 +511,56 @@ fn install_natives<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result
     native!("now", |s| s.started.elapsed().as_secs_f64() * 1000.0);
     native!("random", |_s, count: u32| random_hex(count));
     native!("btoa", |_s, text: String| btoa(&text));
+    native!("cssColor", |_s, value: String| {
+        apollo_engine::layout::parse_color(&value).map(|(color, alpha)| {
+            vec![
+                f64::from(color.0),
+                f64::from(color.1),
+                f64::from(color.2),
+                f64::from(alpha),
+            ]
+        })
+    });
+    native!("canvasSize", |s, handle: u32, width: u32, height: u32| {
+        let resized = s.canvases.borrow_mut().resize(handle, width, height);
+        if resized {
+            s.document.borrow_mut().mark_canvas(handle);
+        }
+        resized
+    });
+    native!("canvasDraw", |s,
+                           handle: u32,
+                           mode: u32,
+                           path: Vec<f64>,
+                           style: Vec<f64>| s
+        .canvases
+        .borrow_mut()
+        .draw(handle, mode, &path, &style));
+    native!("canvasRead", |s,
+                           handle: u32,
+                           x: i32,
+                           y: i32,
+                           width: u32,
+                           height: u32| s
+        .canvases
+        .borrow()
+        .read(handle, x, y, width, height));
+    native!("canvasWrite", |s,
+                            handle: u32,
+                            hex: String,
+                            x: i32,
+                            y: i32,
+                            width: u32| s
+        .canvases
+        .borrow_mut()
+        .write(handle, &hex, x, y, width));
+    native!("canvasPng", |s, handle: u32| {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        s.canvases
+            .borrow()
+            .png(handle)
+            .map(|bytes| STANDARD.encode(bytes))
+    });
     native!("atob", |_s, text: String| atob(&text));
     native!("digest", |_s, algorithm: String, hex: String| digest_hex(
         &algorithm, &hex
@@ -550,6 +602,7 @@ impl DocumentScripts {
             started: Instant::now(),
             rejections: RefCell::default(),
             next_rejection: Cell::new(1),
+            canvases: RefCell::default(),
         });
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
         runtime.set_memory_limit(HEAP_LIMIT);
@@ -932,6 +985,11 @@ impl DocumentScripts {
     }
 
     /// Takes what scripts asked for since the last call.
+    /// Bitmaps of the canvases drawn since the last call, by element handle.
+    pub fn take_canvases(&self) -> Vec<(u32, apollo_engine::layout::assets::Bitmap)> {
+        self.shared.canvases.borrow_mut().take_dirty()
+    }
+
     pub fn take_effects(&self) -> Effects {
         std::mem::take(&mut *self.shared.effects.borrow_mut())
     }

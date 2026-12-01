@@ -2,6 +2,7 @@
 
 pub mod assets;
 mod css;
+pub use css::parse_color;
 pub mod forms;
 pub mod query;
 pub mod svg;
@@ -13,6 +14,10 @@ use crate::{Node, html_space};
 use css::{Align, Before, Display, Element, Position, Style, Stylesheet, grid};
 
 pub const MAX_SCRIPT_TIMER_DELAY_MS: u32 = 60_000;
+
+/// Attribute the script document adds to exported `<canvas>` elements that
+/// have a drawing surface. Scripts never see it.
+pub const CANVAS_ATTRIBUTE: &str = "\u{1}canvas";
 
 /// A row item: its node, whether it is the first child, its flex basis,
 /// its `flex-grow`, and whether it has an explicit width.
@@ -863,6 +868,32 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                     style.width = Some(css::Width::Pixels(width));
                     if style.height.is_none() {
                         style.height = Some(height);
+                    }
+                }
+                self.image(bitmap, style, link, line);
+            }
+            return;
+        }
+
+        if name == "canvas" && self.scripting {
+            // Drawn by scripts in the renderer; its bitmap is keyed by the
+            // surface id the document exports. Fallback content is skipped.
+            let size = |name, default| {
+                css::attr(attrs, name)
+                    .and_then(|value| value.trim().parse::<i32>().ok())
+                    .filter(|value| (1..=8192).contains(value))
+                    .unwrap_or(default)
+            };
+            if let Some(bitmap) = css::attr(attrs, CANVAS_ATTRIBUTE)
+                .and_then(|id| self.image_keys.get(&format!("canvas:{id}")))
+                .copied()
+                && bitmap < self.page.images.len()
+            {
+                let mut style = style;
+                if style.width.is_none() {
+                    style.width = Some(css::Width::Pixels(size("width", 300)));
+                    if style.height.is_none() {
+                        style.height = Some(size("height", 150));
                     }
                 }
                 self.image(bitmap, style, link, line);

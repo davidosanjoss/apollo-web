@@ -1514,6 +1514,15 @@ fn color(value: &str) -> Option<Color> {
     (alpha >= 0.1).then(|| Color(blend(red), blend(green), blend(blue)))
 }
 
+/// A CSS color with its alpha, for `canvas` styles.
+pub fn parse_color(value: &str) -> Option<(Color, f32)> {
+    let value = value.trim().to_ascii_lowercase();
+    if value == "transparent" {
+        return Some((Color(0, 0, 0), 0.0));
+    }
+    color_alpha(&value)
+}
+
 fn color_alpha(value: &str) -> Option<(Color, f32)> {
     if let Some(arguments) = value
         .strip_prefix("rgba(")

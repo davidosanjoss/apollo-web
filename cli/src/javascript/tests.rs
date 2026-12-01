@@ -617,3 +617,43 @@ fn base64_round_trips_latin1_and_refuses_wider_text() {
         "T2zh Olá true InvalidCharacterError InvalidCharacterError"
     );
 }
+
+#[test]
+fn canvas_2d_draws_into_a_bitmap_for_layout() {
+    let (nodes, session) = start(
+        r#"
+        <canvas id=chart width=40 height=20></canvas>
+        <span id=result></span>
+        <script>
+            const canvas = document.getElementById("chart");
+            const context = canvas.getContext("2d");
+            context.fillStyle = "rgb(255, 0, 0)";
+            context.fillRect(0, 0, 20, 20);
+            context.translate(20, 0);
+            context.fillStyle = "blue";
+            context.beginPath();
+            context.arc(10, 10, 8, 0, Math.PI * 2);
+            context.fill();
+            context.clearRect(-20, 0, 2, 2);
+            const pixel = (x, y) => Array.from(context.getImageData(x, y, 1, 1).data).join(",");
+            document.getElementById("result").textContent = [
+                pixel(5, 5), pixel(30, 10), pixel(1, 1), pixel(39, 0),
+                canvas.toDataURL().startsWith("data:image/png;base64,"),
+                String(canvas.getContext("webgl")), context === canvas.getContext("2d"),
+            ].join(" ");
+        </script>
+    "#,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        render_text(&nodes).ends_with("255,0,0,255 0,0,255,255 0,0,0,0 0,0,0,0 true null true"),
+        "{}",
+        render_text(&nodes)
+    );
+    let canvases = session.take_canvases();
+    assert_eq!(canvases.len(), 1);
+    assert_eq!((canvases[0].1.width, canvases[0].1.height), (40, 20));
+    let html = format!("{nodes:?}");
+    assert!(html.contains("\\u{1}canvas"), "{html}");
+}

@@ -580,7 +580,7 @@ fn jpeg(body: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
 
 /// Averages pixel blocks so the bitmap fits the per-image budget. Pages keep
 /// images at display size instead of the camera resolution the server sent.
-fn shrink(width: usize, height: usize, rgba: &[u8]) -> Bitmap {
+pub(crate) fn shrink(width: usize, height: usize, rgba: &[u8]) -> Bitmap {
     let side = MAX_IMAGE_SIDE as usize;
     let mut scale = (side as f64 / width as f64).min(side as f64 / height as f64);
     scale = scale.min((MAX_IMAGE_PIXELS as f64 / (width * height) as f64).sqrt());

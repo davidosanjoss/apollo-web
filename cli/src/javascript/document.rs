@@ -56,6 +56,9 @@ pub(super) struct Document {
     geometry_generation: u64,
     /// How far the page is scrolled, which moves fixed boxes on the page.
     scroll: i32,
+    /// `<canvas>` elements with a drawing surface, exported to layout with
+    /// an internal attribute that names their bitmap.
+    canvases: std::collections::HashSet<u32>,
 }
 
 impl Document {
@@ -67,6 +70,7 @@ impl Document {
                 children: Vec::new(),
             }],
             changed: false,
+            canvases: std::collections::HashSet::new(),
             generation: 0,
             order: Vec::new(),
             geometry: HashMap::new(),
@@ -159,9 +163,16 @@ impl Document {
             Data::Text(text) => Some(Node::Text(text.clone())),
             Data::Element { name, attrs } => {
                 order.push(handle);
+                let mut attrs = attrs.clone();
+                if self.canvases.contains(&handle) {
+                    attrs.push((
+                        apollo_engine::layout::CANVAS_ATTRIBUTE.to_owned(),
+                        handle.to_string(),
+                    ));
+                }
                 Some(Node::Element {
                     name: name.clone(),
-                    attrs: attrs.clone(),
+                    attrs,
                     children: self.export_children(handle, order),
                 })
             }
@@ -244,6 +255,13 @@ impl Document {
                 )
             })
             .map(|(handle, _, _)| handle)
+    }
+
+    /// Marks `handle` as a canvas with a surface, so layout draws it.
+    pub fn mark_canvas(&mut self, handle: u32) {
+        if self.name(handle).as_deref() == Some("canvas") && self.canvases.insert(handle) {
+            self.touch(handle);
+        }
     }
 
     fn touch(&mut self, handle: u32) {

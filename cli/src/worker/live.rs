@@ -306,6 +306,36 @@ fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T, limit: usize) -
     writer.flush()
 }
 
+/// Stores canvas bitmaps under `canvas:<handle>`, within the page image
+/// limits. Returns whether any changed.
+fn canvas_bitmaps(bitmaps: Vec<(u32, Bitmap)>, assets: &mut Assets) -> bool {
+    use apollo_engine::layout::assets::{MAX_PAGE_IMAGE_BYTES, MAX_PAGE_IMAGES};
+    let mut changed = false;
+    for (handle, bitmap) in bitmaps {
+        let key = format!("canvas:{handle}");
+        let existing = assets.image_keys.get(&key).copied();
+        let total: usize = assets
+            .images
+            .iter()
+            .map(|image| image.rgba.len())
+            .sum::<usize>()
+            - existing.map_or(0, |index| assets.images[index].rgba.len());
+        if total + bitmap.rgba.len() > MAX_PAGE_IMAGE_BYTES {
+            continue;
+        }
+        match existing {
+            Some(index) => assets.images[index] = bitmap,
+            None if assets.images.len() < MAX_PAGE_IMAGES => {
+                assets.image_keys.insert(key, assets.images.len());
+                assets.images.push(bitmap);
+            }
+            None => continue,
+        }
+        changed = true;
+    }
+    changed
+}
+
 /// Layout only needs image sizes, not their pixels.
 fn geometry_assets(assets: &Assets) -> Assets {
     Assets {
@@ -392,6 +422,13 @@ pub fn run() -> Result<(), String> {
     let mut follow = None;
     loop {
         let mut page = None;
+        // Canvases drawn by the last task replace their bitmaps.
+        if let Ok(session) = &scripts
+            && canvas_bitmaps(session.take_canvases(), &mut assets.borrow_mut())
+        {
+            dirty = true;
+            sent_images = usize::MAX;
+        }
         if dirty {
             // Scripts may have added styles with inline icons.
             subresources::css_images(&mut assets.borrow_mut(), &nodes);
