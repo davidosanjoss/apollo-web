@@ -107,6 +107,10 @@ pub struct Page {
     /// `position: fixed` elements, painted over the rest.
     #[cfg_attr(feature = "serde", serde(default))]
     pub fixed: Vec<(usize, usize)>,
+    /// Alpha of each command, from `opacity` and translucent backgrounds.
+    /// Empty when everything is opaque; otherwise as long as `commands`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub alpha: Vec<u8>,
 }
 
 /// An element's box while layout runs: the paint commands it produced and,
@@ -161,6 +165,7 @@ impl Page {
     #[cfg(feature = "serde")]
     pub fn validate(&self) -> bool {
         self.fixed.len() <= 256
+            && (self.alpha.is_empty() || self.alpha.len() == self.commands.len())
             && self
                 .fixed
                 .iter()
@@ -338,6 +343,7 @@ pub fn layout_with_assets(
             javascript_timer_ms: None,
             boxes: Vec::new(),
             fixed: Vec::new(),
+            alpha: Vec::new(),
         },
         sheet: &sheet,
         image_keys: &assets.image_keys,
@@ -383,6 +389,10 @@ pub fn layout_with_assets(
                 (item.node, rect, pinned)
             })
             .collect();
+    }
+    if !state.page.alpha.is_empty() {
+        let length = state.page.commands.len();
+        state.page.alpha.resize(length, 255);
     }
     let stacking = std::mem::take(&mut state.stacking);
     stack(&mut state.page, stacking);
@@ -434,6 +444,9 @@ fn stack(page: &mut Page, mut contexts: Vec<Context>) {
         *start = first;
         contiguous
     });
+    if page.alpha.len() == order.len() {
+        page.alpha = order.iter().map(|&old| page.alpha[old]).collect();
+    }
     let mut commands: Vec<Option<Paint>> = std::mem::take(&mut page.commands)
         .into_iter()
         .map(Some)
@@ -687,21 +700,27 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
     ) {
         // Positioned boxes with a `z-index`, and fixed ones, form stacking
         // contexts that are reordered once the page is laid out.
+        // Partial opacity also forms a context, so raised children stay
+        // inside the faded group.
         let context = if style.fixed && self.sheet.keep_fixed {
             Some(style.z_index.unwrap_or(0))
-        } else if style.position != Position::Static {
+        } else if style.position != Position::Static && style.z_index.is_some() {
             style.z_index
+        } else if style.opacity < 255 {
+            Some(0)
         } else {
             None
         };
         let start = self.page.commands.len();
         if self.recorded.is_none() {
             self.place(node, element, style, link, line, row_item);
+            self.fade(start..self.page.commands.len(), style.opacity);
             self.stacking_context(start, context);
             return;
         }
         let (top, left, right) = (self.y, line.left, line.right);
         self.place(node, element, style, link, line, row_item);
+        self.fade(start..self.page.commands.len(), style.opacity);
         self.stacking_context(start, context);
         let block = !matches!(style.display, Display::Inline) || row_item;
         let frame = Rect {
@@ -720,6 +739,18 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 end,
                 frame,
             });
+        }
+    }
+
+    /// Multiplies the alpha of `range` by `alpha`.
+    fn fade(&mut self, range: std::ops::Range<usize>, alpha: u8) {
+        if alpha == 255 || range.is_empty() {
+            return;
+        }
+        let length = self.page.commands.len();
+        self.page.alpha.resize(length, 255);
+        for value in &mut self.page.alpha[range.start.min(length)..range.end.min(length)] {
+            *value = (u16::from(*value) * u16::from(alpha) / 255) as u8;
         }
     }
 
@@ -962,25 +993,21 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             width,
             height: 0,
         };
-        let fill = style
-            .background
-            .filter(|_| !style.translucent)
-            .map(|color| {
-                let index = self.page.commands.len();
-                self.page.commands.push(Paint::Fill(bounds, color));
-                (index, color)
-            });
+        let fill = style.background.map(|color| {
+            let index = self.page.commands.len();
+            self.page.commands.push(Paint::Fill(bounds, color));
+            self.fade(index..index + 1, style.background_alpha);
+            (index, color)
+        });
         // The background image, or the masked background, goes in a slot
         // above the fill once the box has its height.
-        let layer_slot = (!style.translucent
-            && (style.background_image.image != 0 || style.mask.image != 0))
-            .then(|| {
-                let index = self.page.commands.len();
-                self.page
-                    .commands
-                    .push(Paint::Fill(Rect::default(), Color(0, 0, 0)));
-                index
-            });
+        let layer_slot = (style.background_image.image != 0 || style.mask.image != 0).then(|| {
+            let index = self.page.commands.len();
+            self.page
+                .commands
+                .push(Paint::Fill(Rect::default(), Color(0, 0, 0)));
+            index
+        });
         let content = self.page.commands.len();
 
         let content_left = x + pad_left;
@@ -1064,6 +1091,9 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             link: None,
             tint,
         };
+        if tint.is_some() {
+            self.fade(slot..slot + 1, style.background_alpha);
+        }
     }
 
     fn borders(&mut self, bounds: Rect, style: Style) {
@@ -2221,6 +2251,37 @@ mod tests {
             command,
             Paint::Fill(bounds, Color(255, 0, 0)) if bounds.width == 140
         )));
+    }
+
+    #[test]
+    fn opacity_and_rgba_backgrounds_set_command_alpha() {
+        let page = page(
+            "<div style='opacity:0.5'><div style='height:10px;background:rgba(0,0,0,0.5)'></div>texto</div>\
+             <div style='height:10px;background:#00ff0080'></div><p>opaco</p>",
+            200,
+        );
+        let alpha: Vec<(String, u8)> = page
+            .commands
+            .iter()
+            .zip(&page.alpha)
+            .map(|(command, alpha)| {
+                let name = match command {
+                    Paint::Fill(_, color) => format!("{color:?}"),
+                    Paint::Text { value, .. } => value.clone(),
+                    _ => String::new(),
+                };
+                (name, *alpha)
+            })
+            .collect();
+        assert_eq!(
+            alpha,
+            [
+                ("Color(0, 0, 0)".into(), 64),
+                ("texto".into(), 128),
+                ("Color(0, 255, 0)".into(), 128),
+                ("opaco".into(), 255),
+            ]
+        );
     }
 
     #[test]

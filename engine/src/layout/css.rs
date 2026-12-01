@@ -178,9 +178,11 @@ pub(super) struct Style {
     /// `text-indent` far to the left, the usual way to hide a label while
     /// keeping it for screen readers. Inherited, like `text-indent`.
     pub(super) hide_text: bool,
-    /// Partial `opacity`. Without compositing, a translucent element's own
-    /// background is left out, so dimming curtains do not black out the page.
-    pub(super) translucent: bool,
+    /// `opacity` in 0..=255, applied to everything the element paints.
+    pub(super) opacity: u8,
+    /// Alpha of `background-color`, so `rgba()` curtains dim the page
+    /// instead of covering it.
+    pub(super) background_alpha: u8,
     pub(super) background_image: Layer,
     /// `mask-image`: the background color shows only where the image is
     /// opaque, the usual way to tint icons.
@@ -238,7 +240,8 @@ impl Default for Style {
             family: Family::Sans,
             translate: [None; 2],
             hide_text: false,
-            translucent: false,
+            opacity: 255,
+            background_alpha: 255,
             background_image: Layer::default(),
             mask: Layer::default(),
         }
@@ -249,7 +252,7 @@ impl Default for Style {
 enum Property {
     Display(Display),
     Color(Color),
-    Background(Option<Color>),
+    Background(Option<(Color, u8)>),
     Size(u16),
     Margin(Side, Option<i32>),
     Padding(Side, i32),
@@ -285,7 +288,7 @@ enum Property {
     Family(Family),
     Translate([Option<Width>; 2]),
     HideText(bool),
-    Translucent(bool),
+    Opacity(u8),
     BackgroundImage(u64),
     BackgroundFit(Fit),
     BackgroundPlace([u8; 2]),
@@ -333,7 +336,7 @@ impl Property {
             Self::Family(_) => 48,
             Self::Translate(_) => 49,
             Self::HideText(_) => 50,
-            Self::Translucent(_) => 51,
+            Self::Opacity(_) => 51,
             Self::BackgroundImage(_) => 52,
             Self::BackgroundFit(_) => 53,
             Self::BackgroundPlace(_) => 54,
@@ -349,7 +352,10 @@ impl Property {
         match self {
             Self::Display(value) => style.display = value,
             Self::Color(value) => style.color = value,
-            Self::Background(value) => style.background = value,
+            Self::Background(value) => {
+                style.background = value.map(|(color, _)| color);
+                style.background_alpha = value.map_or(255, |(_, alpha)| alpha);
+            }
             Self::Size(value) => style.size = value,
             Self::Margin(side, value) => style.margin[side as usize] = value,
             Self::Padding(side, value) => style.padding[side as usize] = value,
@@ -385,7 +391,7 @@ impl Property {
             Self::Family(value) => style.family = value,
             Self::Translate(value) => style.translate = value,
             Self::HideText(value) => style.hide_text = value,
-            Self::Translucent(value) => style.translucent = value,
+            Self::Opacity(value) => style.opacity = value,
             Self::BackgroundImage(value) => style.background_image.image = value,
             Self::BackgroundFit(value) => style.background_image.fit = value,
             Self::BackgroundPlace(value) => style.background_image.place = value,
@@ -888,7 +894,9 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
             };
             return Some([
                 Some(Property::Transparent(opacity < 0.05)),
-                Some(Property::Translucent(opacity < 0.95)),
+                Some(Property::Opacity(
+                    (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
+                )),
                 None,
                 None,
             ]);
@@ -1022,7 +1030,7 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
                 Some(Property::Background(None))
             } else {
                 tokens(value)
-                    .find_map(color)
+                    .find_map(background_color)
                     .map(|color| Property::Background(Some(color)))
             };
             return Some([
@@ -1048,7 +1056,7 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
         "background-position" => Property::BackgroundPlace(place(tokens(value))),
         "mask-position" | "-webkit-mask-position" => Property::MaskPlace(place(tokens(value))),
         "background-color" if transparent(value) => Property::Background(None),
-        "background-color" => Property::Background(Some(color(value)?)),
+        "background-color" => Property::Background(Some(background_color(value)?)),
         "font-size" => Property::Size(font_size(value, viewport)?),
         "flex" => {
             let mut parts = value.split_ascii_whitespace();
@@ -1491,6 +1499,12 @@ fn line_height(value: &str, viewport: i32) -> Option<LineHeight> {
 fn transparent(value: &str) -> bool {
     matches!(value, "transparent" | "none" | "unset" | "initial")
         || color_alpha(value).is_some_and(|(_, alpha)| alpha < 0.1)
+}
+
+/// A background color and its alpha, kept apart so the window can blend it.
+fn background_color(value: &str) -> Option<(Color, u8)> {
+    let (color, alpha) = color_alpha(value)?;
+    (alpha >= 0.1).then(|| (color, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8))
 }
 
 fn color(value: &str) -> Option<Color> {

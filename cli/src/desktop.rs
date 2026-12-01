@@ -1513,15 +1513,23 @@ fn paint(
             continue;
         }
         let y = y + BAR_HEIGHT;
+        // `opacity` and translucent backgrounds.
+        let alpha = page.alpha.get(index).copied().unwrap_or(255);
+        if alpha == 0 {
+            continue;
+        }
         match command {
             Paint::Fill(_, color) => {
-                canvas.set_draw_color(sdl_color(*color));
+                let Color(red, green, blue) = *color;
+                canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
+                canvas.set_draw_color(SdlColor::RGBA(red, green, blue, alpha));
                 canvas.fill_rect(Rect::new(
                     bounds.x,
                     y,
                     bounds.width as u32,
                     bounds.height as u32,
                 ))?;
+                canvas.set_blend_mode(sdl2::render::BlendMode::None);
             }
             Paint::Control { control, .. } => {
                 let field = &page.controls[*control];
@@ -1577,6 +1585,7 @@ fn paint(
                     )
                     .map_err(|error| error.to_string())?;
                 texture.set_blend_mode(sdl2::render::BlendMode::Blend);
+                texture.set_alpha_mod(alpha);
                 texture
                     .update(None, rgba, bitmap.width as usize * 4)
                     .map_err(|error| error.to_string())?;
@@ -1601,11 +1610,12 @@ fn paint(
                     italic: *italic,
                     family: *family,
                 };
-                let height = text(
+                let height = faded_text(
                     canvas,
                     fonts.styled(*size, face)?,
                     value,
                     *color,
+                    alpha,
                     bounds.x,
                     y,
                 )?;
@@ -1644,14 +1654,29 @@ fn text(
     x: i32,
     y: i32,
 ) -> Result<i32, String> {
+    faded_text(canvas, font, value, color, 255, x, y)
+}
+
+fn faded_text(
+    canvas: &mut Canvas<Window>,
+    font: &Font<'_, '_>,
+    value: &str,
+    color: Color,
+    alpha: u8,
+    x: i32,
+    y: i32,
+) -> Result<i32, String> {
     let surface = font
         .render(value)
         .blended(sdl_color(color))
         .map_err(|error| error.to_string())?;
     let textures = canvas.texture_creator();
-    let texture = textures
+    let mut texture = textures
         .create_texture_from_surface(&surface)
         .map_err(|error| error.to_string())?;
+    if alpha < 255 {
+        texture.set_alpha_mod(alpha);
+    }
     canvas.copy(
         &texture,
         None,
