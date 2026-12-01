@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 
 #[derive(Debug, PartialEq, Eq)]

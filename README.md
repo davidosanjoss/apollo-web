@@ -16,7 +16,7 @@ cargo run --locked -p apollo-cli -- text fixtures/primeira-pagina.html
 
 `tokens` mostra como a leitura separa tags, atributos e texto. `tree` mostra como o motor organiza esses elementos numa árvore, inclusive com o fechamento implícito dos parágrafos da fixture. `text` percorre a árvore e mostra o conteúdo legível.
 
-A biblioteca em `engine/` concentra o processamento usado pela CLI e pela janela. A CLI em `cli/` lê arquivos UTF-8 de até 1 MiB, aceita BOM inicial e tem limite de 128 elementos abertos no motor. O subconjunto inclui atributos com e sem aspas, comentários, elementos vazios e algumas regras de fechamento implícito para parágrafos e itens de lista. As referências com ponto e vírgula aceitas são `amp`, `lt`, `gt`, `quot`, `apos`, `nbsp` e referências numéricas dentro do limite do analisador. Scripts e estilos ficam fora da saída textual. O modo textual continua disponível para isolar e diagnosticar a etapa de HTML.
+A biblioteca em `engine/` concentra o processamento usado pela CLI e pela janela. A CLI em `cli/` lê arquivos UTF-8 de até 4 MiB, aceita BOM inicial e tem limite de 128 elementos abertos no motor. O subconjunto inclui atributos com e sem aspas, comentários, elementos vazios e algumas regras de fechamento implícito para parágrafos e itens de lista. As referências com ponto e vírgula aceitas são `amp`, `lt`, `gt`, `quot`, `apos`, `nbsp` e referências numéricas dentro do limite do analisador. Scripts e estilos ficam fora da saída textual. O modo textual continua disponível para isolar e diagnosticar a etapa de HTML.
 
 ## Janela no Linux
 
@@ -52,7 +52,7 @@ Abra a página e siga o link na janela:
 cargo run --locked -p apollo-cli --features desktop -- window-url http://127.0.0.1:8765/pagina-estilizada.html
 ```
 
-O Apollo busca o documento HTML solicitado, com corpo UTF-8 de até 1 MiB, até quatro redirecionamentos e prazo de quatro segundos por navegação. No modo de loopback, links e redirecionamentos devem manter esquema, IP e porta. O cliente usa `reqwest` com rustls e as raízes públicas fornecidas pela biblioteca. Certificados não confiáveis são rejeitados e proxies do ambiente ficam desativados. O modo de teste busca o HTML sob demanda e opera sem telemetria. [Documentação do cliente HTTP](https://docs.rs/reqwest/0.12.28/reqwest/blocking/struct.ClientBuilder.html)
+O Apollo busca o documento HTML solicitado, com corpo UTF-8 de até 4 MiB (aceita gzip, Brotli e deflate), até quatro redirecionamentos e prazo de quatro segundos por navegação. No modo de loopback, links e redirecionamentos devem manter esquema, IP e porta. O cliente usa `reqwest` com rustls, se identifica com um User-Agent de Firefox acrescido de `Apollo/0.1` e as raízes públicas fornecidas pela biblioteca. Certificados não confiáveis são rejeitados e proxies do ambiente ficam desativados. O modo de teste busca o HTML sob demanda e opera sem telemetria. [Documentação do cliente HTTP](https://docs.rs/reqwest/0.12.28/reqwest/blocking/struct.ClientBuilder.html)
 
 ### Isolamento experimental
 

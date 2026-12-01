@@ -392,6 +392,7 @@ impl Browser {
                 height: 600,
                 sent_scroll: 0,
                 scroll_sent_at: Instant::now(),
+                pending_click: None,
                 protect: true,
                 blocked: network::Blocked::default(),
             }),
@@ -526,6 +527,7 @@ impl Browser {
                 if navigation {
                     self.notice = None;
                     remote.sent_scroll = self.scroll;
+                    remote.pending_click = None;
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);
@@ -577,6 +579,18 @@ impl Browser {
                     && let (Some(html), Some(live)) = (remote.html.clone(), remote.live.clone())
                 {
                     remote.requests_job(html, live, effects.requests);
+                } else if let Some((x, y)) = remote.pending_click.take()
+                    && remote.scripting
+                    && let (Some(html), Some(live)) = (remote.html.clone(), remote.live.clone())
+                {
+                    remote.start_job(
+                        Action::Script,
+                        remote.url.clone(),
+                        Some(html),
+                        Some(live),
+                        Update::Click { x, y },
+                    );
+                    return true;
                 }
                 // A script task that changed nothing on screen needs no redraw.
                 if quiet {
@@ -663,15 +677,21 @@ impl Browser {
         let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone()) else {
             return false;
         };
-        if remote.job.is_none() {
-            remote.width = width;
-            remote.start_job(
+        remote.width = width;
+        match &remote.job {
+            None => remote.start_job(
                 Action::Script,
                 remote.url.clone(),
                 Some(input),
                 Some(live),
                 Update::Click { x, y },
-            );
+            ),
+            // The page is busy with a script task: the click waits for it.
+            Some(job) if matches!(job.action, Action::Script | Action::Resize) => {
+                remote.pending_click = Some((x, y));
+            }
+            // A navigation is under way; the click was on the old page.
+            Some(_) => {}
         }
         true
     }
@@ -1009,6 +1029,9 @@ struct Remote {
     /// The scroll position scripts last heard about.
     sent_scroll: i32,
     scroll_sent_at: Instant,
+    /// A click that arrived while a script task ran; it goes to the page
+    /// as soon as that task ends.
+    pending_click: Option<(i32, i32)>,
     /// Ad and tracker blocking for this tab. F12 pauses it until reenabled.
     protect: bool,
     blocked: network::Blocked,

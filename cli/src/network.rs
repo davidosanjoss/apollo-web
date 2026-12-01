@@ -282,6 +282,7 @@ impl Connection {
             let builder = Client::builder()
                 .no_proxy()
                 .redirect(Policy::none())
+                .user_agent(crate::javascript::USER_AGENT)
                 .connect_timeout(TIMEOUT);
             if mode == Mode::Public {
                 builder.dns_resolver(Arc::new(PublicDns))

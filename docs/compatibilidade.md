@@ -4,7 +4,7 @@ Versão `0.1.0-alpha.1` · Linux x86_64 · Páginas estáticas em ambiente local
 
 | Área | Suporte atual |
 | --- | --- |
-| HTML | UTF-8, atributos, comentários, entidades básicas, recuperação parcial da árvore e links. Limite de 1 MiB de entrada e 128 elementos abertos. |
+| HTML | UTF-8, atributos, comentários, entidades básicas, recuperação parcial da árvore e links. Limite de 4 MiB de entrada e 128 elementos abertos. |
 | CSS | Regras em `<style>` e atributos, seletores por tag, classe e ID, herança de cor e tamanho do texto e layout básico de blocos. |
 | Janela | Rolagem, redimensionamento, navegação por links locais, voltar, abas e painel de recursos. |
 | Rede | HTTP e HTTPS em IP de loopback, com até quatro redirecionamentos da mesma origem e validação de certificados TLS. |
