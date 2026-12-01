@@ -882,7 +882,7 @@
             result.getNamedItem = (name) => result.find((attribute) => attribute.name === String(name).toLowerCase()) ?? null;
             return result;
         }
-        getAttribute(name) { return native.attr(this[HANDLE], String(name).toLowerCase()); }
+        getAttribute(name) { return native.attr(this[HANDLE], String(name).toLowerCase()) ?? null; }
         getAttributeNS(_, name) { return this.getAttribute(name); }
         getAttributeNames() { return native.attrs(this[HANDLE]).filter((_, index) => index % 2 === 0); }
         hasAttribute(name) { return this.getAttribute(name) != null; }
@@ -1094,9 +1094,9 @@
     });
     elementClass("HTMLLinkElement", ["link"], [["href", "href", "url"], ["rel"], ["media"], ["type"], ["as"], ["crossOrigin", "crossorigin"], ["integrity"], ["hreflang"], ["sizes"]], {
         get relList() { return new DOMTokenList(this, "rel"); },
-        get sheet() { return null; },
+        get sheet() { return /(^|\s)stylesheet(\s|$)/i.test(this.rel) ? sheetOf(this) : null; },
     });
-    elementClass("HTMLStyleElement", ["style"], [["media"], ["type"]], { get sheet() { return null; } });
+    elementClass("HTMLStyleElement", ["style"], [["media"], ["type"]], { get sheet() { return sheetOf(this); } });
     elementClass("HTMLMetaElement", ["meta"], [["name"], ["content"], ["httpEquiv", "http-equiv"], ["charset"]]);
     // Frames never load: each behaves like a cross-origin frame whose page
     // stays out of reach. Its window takes messages and drops them, and its
@@ -1154,13 +1154,21 @@
         select() {},
         setSelectionRange() {},
         get selectionStart() { return this.value.length; },
+        set selectionStart(_) {},
         get selectionEnd() { return this.value.length; },
+        set selectionEnd(_) {},
+        get selectionDirection() { return "none"; },
+        set selectionDirection(_) {},
     };
     elementClass("HTMLInputElement", ["input"], [["type"], ["name"], ["placeholder"], ["checked", "checked", "boolean"], ["disabled", "disabled", "boolean"], ["readOnly", "readonly", "boolean"], ["required", "required", "boolean"], ["autocomplete"], ["min"], ["max"], ["step"], ["pattern"], ["maxLength", "maxlength", "number"], ["multiple", "multiple", "boolean"], ["accept"], ["src", "src", "url"], ["alt"], ["autofocus", "autofocus", "boolean"], ["size", "size", "number"], ["inputMode", "inputmode"]], merge({
         get type() { return (this.getAttribute("type") ?? "text").toLowerCase(); },
         set type(value) { setAttr(this, "type", value); },
         get defaultChecked() { return this.hasAttribute("checked"); },
+        set defaultChecked(value) { if (value) setAttr(this, "checked", ""); else this.removeAttribute("checked"); },
         get files() { return []; },
+        set files(_) {},
+        get valueAsNumber() { const number = parseFloat(this.value); return Number.isFinite(number) ? number : NaN; },
+        set valueAsNumber(value) { this.value = String(value); },
     }, formValue));
     elementClass("HTMLTextAreaElement", ["textarea"], [["name"], ["placeholder"], ["disabled", "disabled", "boolean"], ["readOnly", "readonly", "boolean"], ["required", "required", "boolean"], ["rows", "rows", "number"], ["cols", "cols", "number"], ["maxLength", "maxlength", "number"]], formValue);
     elementClass("HTMLSelectElement", ["select"], [["name"], ["disabled", "disabled", "boolean"], ["multiple", "multiple", "boolean"], ["required", "required", "boolean"]], merge({
@@ -1587,7 +1595,14 @@
         get links() { return this.querySelectorAll("a[href], area[href]"); }
         get forms() { return this.querySelectorAll("form"); }
         get scripts() { return this.querySelectorAll("script"); }
-        get styleSheets() { return []; }
+        get styleSheets() {
+            return Array.from(this.querySelectorAll("style, link[rel~=stylesheet]"), (element) => element.sheet).filter(Boolean);
+        }
+        get adoptedStyleSheets() { return adoptedSheets.slice(); }
+        set adoptedStyleSheets(list) {
+            adoptedSheets = Array.from(list ?? []).filter((sheet) => sheet instanceof CSSStyleSheet);
+            syncAdopted();
+        }
         get fonts() { return fonts; }
         get cookie() { return cookies.read(); }
         set cookie(value) { cookies.write(String(value)); }
@@ -1622,11 +1637,8 @@
                 createContextualFragment: (html) => { const fragment = new DocumentFragment(); for (const node of fragmentNodes(String(html))) fragment.appendChild(node); return fragment; },
             };
         }
-        createTreeWalker(root) {
-            const nodes = [root, ...(root.querySelectorAll ? Array.from(root.querySelectorAll("*")) : [])];
-            let index = 0;
-            return { currentNode: root, nextNode() { index++; this.currentNode = nodes[index] ?? null; return this.currentNode; } };
-        }
+        createTreeWalker(root, whatToShow, filter) { return new TreeWalker(root, whatToShow, filter); }
+        createNodeIterator(root, whatToShow, filter) { return new NodeIterator(root, whatToShow, filter); }
         importNode(node, deep) { return node.cloneNode(deep); }
         adoptNode(node) { if (node.parentNode) removeNode(node); return node; }
         getSelection() { return window.getSelection(); }
@@ -1646,6 +1658,241 @@
         queryCommandSupported() { return false; }
         exitFullscreen() { return Promise.resolve(); }
     }
+    // CSSOM. Rules scripts insert reach layout through the document, which
+    // exports them in place of the <style> text; the DOM scripts see keeps
+    // its text, as in browsers.
+    function splitRules(css) {
+        const rules = [];
+        let depth = 0, start = 0, quote = null;
+        const text = String(css).replace(/\/\*[\s\S]*?\*\//g, "");
+        for (let index = 0; index < text.length; index++) {
+            const ch = text[index];
+            if (quote) { if (ch === quote && text[index - 1] !== "\\") quote = null; continue; }
+            if (ch === "\"" || ch === "'") quote = ch;
+            else if (ch === "{") depth++;
+            else if (ch === "}" && depth > 0 && --depth === 0) { rules.push(text.slice(start, index + 1).trim()); start = index + 1; }
+            else if (ch === ";" && depth === 0) { const rule = text.slice(start, index + 1).trim(); if (rule.startsWith("@")) rules.push(rule); start = index + 1; }
+        }
+        return rules.filter(Boolean);
+    }
+    class CSSRule {
+        constructor(text, sheet) {
+            this.cssText = text;
+            this.parentStyleSheet = sheet;
+            const head = text.slice(0, text.indexOf("{")).trim();
+            this.type = text.startsWith("@media") ? 4 : text.startsWith("@font-face") ? 5 : text.startsWith("@keyframes") ? 7 : text.startsWith("@import") ? 3 : text.startsWith("@") ? 0 : 1;
+            if (this.type === 1) this.selectorText = head;
+            if (this.type === 4) this.media = { mediaText: head.replace(/^@media\s*/, "") };
+            this.style = { cssText: text.slice(text.indexOf("{") + 1, text.lastIndexOf("}")).trim(), getPropertyValue: () => "" };
+        }
+    }
+    Object.assign(CSSRule, { STYLE_RULE: 1, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, KEYFRAMES_RULE: 7 });
+    const MAX_SHEET_RULES = 65536;
+    class CSSStyleSheet {
+        constructor(options = {}, owner = null) {
+            this.ownerNode = owner;
+            this.disabled = false;
+            this.media = { mediaText: options.media ?? "" };
+            this.href = null;
+            this.type = "text/css";
+            this._rules = owner ? splitRules(owner.textContent) : [];
+            this._edited = false;
+        }
+        get cssRules() { return this._rules.map((text) => new CSSRule(text, this)); }
+        get rules() { return this.cssRules; }
+        insertRule(rule, index = 0) {
+            const text = String(rule).trim();
+            if (!text || !/[{;]/.test(text)) throw new DOMException("Regra CSS inválida.", "SyntaxError");
+            if (index < 0 || index > this._rules.length) throw new DOMException("Índice fora do intervalo.", "IndexSizeError");
+            if (this._rules.length >= MAX_SHEET_RULES) throw new DOMException("Regras demais.", "QuotaExceededError");
+            this._rules.splice(index, 0, text);
+            this._sync();
+            return index;
+        }
+        addRule(selector, style, index = this._rules.length) { this.insertRule(`${selector} { ${style} }`, index); return -1; }
+        deleteRule(index) {
+            if (index < 0 || index >= this._rules.length) throw new DOMException("Índice fora do intervalo.", "IndexSizeError");
+            this._rules.splice(index, 1);
+            this._sync();
+        }
+        removeRule(index) { this.deleteRule(index); }
+        replaceSync(text) { this._rules = splitRules(text); this._sync(); }
+        replace(text) { this.replaceSync(text); return NativePromise.resolve(this); }
+        // Libraries insert rules one at a time, thousands per page: the CSS
+        // goes to the document once, after the current task's code.
+        _sync() {
+            this._edited = true;
+            dirtySheets.add(this);
+            if (!sheetFlush) {
+                sheetFlush = true;
+                microtask(flushSheets);
+            }
+        }
+    }
+    const dirtySheets = new Set();
+    let sheetFlush = false;
+    function flushSheets() {
+        sheetFlush = false;
+        let adopted = false;
+        for (const sheet of dirtySheets) {
+            if (sheet.ownerNode) native.setSheet(sheet.ownerNode[HANDLE], sheet._rules.join("\n"));
+            else adopted ||= adoptedSheets.includes(sheet);
+        }
+        dirtySheets.clear();
+        if (adopted) syncAdopted();
+    }
+    const sheets = new WeakMap();
+    function sheetOf(element) {
+        if (!element.isConnected) return null;
+        let sheet = sheets.get(element);
+        if (!sheet) {
+            sheet = new CSSStyleSheet({}, element.localName === "style" ? element : null);
+            if (element.localName === "link") sheet.href = element.href;
+            sheets.set(element, sheet);
+        } else if (element.localName === "style" && !sheet._edited) {
+            sheet._rules = splitRules(element.textContent);
+        }
+        return sheet;
+    }
+    let adoptedSheets = [];
+    function syncAdopted() { native.setAdopted(adoptedSheets.map((sheet) => sheet._rules.join("\n")).join("\n")); }
+    Object.assign(global, { CSSStyleSheet, CSSRule });
+
+    // DOM traversal: NodeFilter, TreeWalker and NodeIterator.
+    const NodeFilter = Object.freeze({
+        FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 0x1, SHOW_ATTRIBUTE: 0x2,
+        SHOW_TEXT: 0x4, SHOW_CDATA_SECTION: 0x8, SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80, SHOW_DOCUMENT: 0x100,
+        SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400,
+    });
+    function acceptNode(walker, node) {
+        if (!((walker.whatToShow >>> 0) & (1 << (node.nodeType - 1)))) return NodeFilter.FILTER_SKIP;
+        const filter = walker.filter;
+        if (!filter) return NodeFilter.FILTER_ACCEPT;
+        const result = typeof filter === "function" ? filter.call(undefined, node) : filter.acceptNode(node);
+        return Number(result) || NodeFilter.FILTER_SKIP;
+    }
+    class TreeWalker {
+        constructor(root, whatToShow = NodeFilter.SHOW_ALL, filter = null) {
+            this.root = root;
+            this.whatToShow = whatToShow >>> 0;
+            this.filter = filter;
+            this.currentNode = root;
+        }
+        parentNode() {
+            let node = this.currentNode;
+            while (node && node !== this.root) {
+                node = node.parentNode;
+                if (node && acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) return (this.currentNode = node);
+            }
+            return null;
+        }
+        _child(first) {
+            let node = first ? this.currentNode.firstChild : this.currentNode.lastChild;
+            while (node) {
+                const result = acceptNode(this, node);
+                if (result === NodeFilter.FILTER_ACCEPT) return (this.currentNode = node);
+                if (result === NodeFilter.FILTER_SKIP) {
+                    const child = first ? node.firstChild : node.lastChild;
+                    if (child) { node = child; continue; }
+                }
+                while (node) {
+                    const sibling = first ? node.nextSibling : node.previousSibling;
+                    if (sibling) { node = sibling; break; }
+                    const parent = node.parentNode;
+                    if (!parent || parent === this.root || parent === this.currentNode) return null;
+                    node = parent;
+                }
+            }
+            return null;
+        }
+        firstChild() { return this._child(true); }
+        lastChild() { return this._child(false); }
+        _sibling(next) {
+            let node = this.currentNode;
+            if (node === this.root) return null;
+            for (;;) {
+                let sibling = next ? node.nextSibling : node.previousSibling;
+                while (sibling) {
+                    node = sibling;
+                    const result = acceptNode(this, node);
+                    if (result === NodeFilter.FILTER_ACCEPT) return (this.currentNode = node);
+                    sibling = next ? node.firstChild : node.lastChild;
+                    if (result === NodeFilter.FILTER_REJECT || !sibling) sibling = next ? node.nextSibling : node.previousSibling;
+                }
+                node = node.parentNode;
+                if (!node || node === this.root || acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) return null;
+            }
+        }
+        nextSibling() { return this._sibling(true); }
+        previousSibling() { return this._sibling(false); }
+        nextNode() {
+            let node = this.currentNode;
+            let result = NodeFilter.FILTER_ACCEPT;
+            for (let steps = 0; steps < 1 << 20; steps++) {
+                if (result !== NodeFilter.FILTER_REJECT && node.firstChild) {
+                    node = node.firstChild;
+                } else {
+                    let next = null;
+                    while (node && node !== this.root) {
+                        if (node.nextSibling) { next = node.nextSibling; break; }
+                        node = node.parentNode;
+                    }
+                    if (!next) return null;
+                    node = next;
+                }
+                result = acceptNode(this, node);
+                if (result === NodeFilter.FILTER_ACCEPT) return (this.currentNode = node);
+            }
+            return null;
+        }
+        previousNode() {
+            let node = this.currentNode;
+            while (node && node !== this.root) {
+                let sibling = node.previousSibling;
+                while (sibling) {
+                    node = sibling;
+                    let result = acceptNode(this, node);
+                    while (result !== NodeFilter.FILTER_REJECT && node.lastChild) {
+                        node = node.lastChild;
+                        result = acceptNode(this, node);
+                    }
+                    if (result === NodeFilter.FILTER_ACCEPT) return (this.currentNode = node);
+                    sibling = node.previousSibling;
+                }
+                if (node === this.root || !node.parentNode) return null;
+                node = node.parentNode;
+                if (acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) return (this.currentNode = node);
+            }
+            return null;
+        }
+    }
+    class NodeIterator {
+        constructor(root, whatToShow = NodeFilter.SHOW_ALL, filter = null) {
+            this._walker = new TreeWalker(root, whatToShow, null);
+            this.root = root;
+            this.whatToShow = whatToShow >>> 0;
+            this.filter = filter;
+            this._started = false;
+        }
+        get referenceNode() { return this._walker.currentNode; }
+        nextNode() {
+            for (;;) {
+                const node = this._started ? this._walker.nextNode() : (this._started = true, this.root);
+                if (!node) return null;
+                if (acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) return node;
+            }
+        }
+        previousNode() {
+            for (;;) {
+                const node = this._walker.previousNode();
+                if (!node) return null;
+                if (acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) return node;
+            }
+        }
+        detach() {}
+    }
+    Object.assign(global, { NodeFilter, TreeWalker, NodeIterator });
+
     mixin(Document, ParentNode);
     defineHandlers(Document.prototype);
 
@@ -2519,6 +2766,273 @@
         storage: { estimate: () => Promise.resolve({ usage: 0, quota: STORAGE_QUOTA }), persist: () => Promise.resolve(false), persisted: () => Promise.resolve(false) },
         connection: { effectiveType: "4g", downlink: 10, rtt: 50, saveData: false, addEventListener() {}, removeEventListener() {} },
     };
+    // Intl for engines without it: Portuguese and English, the languages
+    // the browser reports, with English for anything else.
+    const IntlShim = (() => {
+        const words = {
+            pt: {
+                months: ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"],
+                short: ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."],
+                days: ["domingo", "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado"],
+                shortDays: ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."],
+                group: ".", decimal: ",", list: " e ", listOr: " ou ",
+                units: { second: ["segundo", "segundos"], minute: ["minuto", "minutos"], hour: ["hora", "horas"], day: ["dia", "dias"], week: ["semana", "semanas"], month: ["mês", "meses"], quarter: ["trimestre", "trimestres"], year: ["ano", "anos"] },
+                future: (text) => `em ${text}`, past: (text) => `há ${text}`,
+                compact: [[1e12, " tri"], [1e9, " bi"], [1e6, " mi"], [1e3, " mil"]],
+            },
+            en: {
+                months: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
+                short: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+                days: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+                shortDays: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+                group: ",", decimal: ".", list: ", and ", listOr: ", or ",
+                units: { second: ["second", "seconds"], minute: ["minute", "minutes"], hour: ["hour", "hours"], day: ["day", "days"], week: ["week", "weeks"], month: ["month", "months"], quarter: ["quarter", "quarters"], year: ["year", "years"] },
+                future: (text) => `in ${text}`, past: (text) => `${text} ago`,
+                compact: [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]],
+            },
+        };
+        const symbols = { USD: "$", BRL: "R$", EUR: "€", GBP: "£", JPY: "¥", CNY: "CN¥", ARS: "$", MXN: "$", CAD: "CA$", AUD: "A$" };
+        function pick(locales) {
+            const list = locales == null ? [] : Array.isArray(locales) ? locales : [locales];
+            const requested = String(list.find((item) => typeof item === "string" || item instanceof Locale) ?? navigator.language);
+            return requested.toLowerCase().startsWith("pt") ? (/^pt-pt/i.test(requested) ? "pt-PT" : "pt-BR")
+                : requested.toLowerCase().startsWith("en") ? (/^en-gb/i.test(requested) ? "en-GB" : "en-US") : "en-US";
+        }
+        const language = (locale) => locale.slice(0, 2);
+        const pad = (value, size = 2) => String(value).padStart(size, "0");
+
+        function group(integer, separator) {
+            return integer.replace(/\B(?=(\d{3})+(?!\d))/g, separator);
+        }
+        class NumberFormat {
+            constructor(locales, options = {}) {
+                this._locale = pick(locales);
+                const style = options.style ?? "decimal";
+                const currencyDigits = style === "currency" ? (options.currency === "JPY" ? 0 : 2) : 0;
+                const minimum = options.minimumFractionDigits ?? currencyDigits;
+                const maximum = Math.max(minimum, options.maximumFractionDigits ?? (style === "currency" ? currencyDigits : style === "percent" ? 0 : 3));
+                this._options = { ...options, style, minimumFractionDigits: minimum, maximumFractionDigits: maximum, useGrouping: options.useGrouping ?? true };
+            }
+            resolvedOptions() { return { locale: this._locale, numberingSystem: "latn", ...this._options }; }
+            formatToParts(value) { return [{ type: "literal", value: this.format(value) }]; }
+            format(value) {
+                const options = this._options;
+                const words_ = words[language(this._locale)];
+                let number = Number(value);
+                if (Number.isNaN(number)) return "NaN";
+                if (!Number.isFinite(number)) return (number < 0 ? "-" : "") + "∞";
+                if (options.style === "percent") number *= 100;
+                let suffix = "";
+                if (options.notation === "compact") {
+                    for (const [size, label] of words_.compact) {
+                        if (Math.abs(number) >= size) {
+                            number /= size;
+                            suffix = label;
+                            break;
+                        }
+                    }
+                }
+                const maximum = options.notation === "compact" && options.maximumFractionDigits === 3 ? (Math.abs(number) < 10 ? 1 : 0) : options.maximumFractionDigits;
+                let [integer, fraction = ""] = Math.abs(number).toFixed(Math.min(20, maximum)).split(".");
+                fraction = fraction.replace(/0+$/, "").padEnd(Math.min(options.minimumFractionDigits, maximum), "0");
+                if (options.minimumIntegerDigits) integer = integer.padStart(options.minimumIntegerDigits, "0");
+                const grouped = options.useGrouping === false ? integer : group(integer, words_.group);
+                let text = grouped + (fraction ? words_.decimal + fraction : "") + suffix;
+                if (options.style === "percent") text += language(this._locale) === "pt" ? "%" : "%";
+                if (options.style === "currency") {
+                    const symbol = options.currencyDisplay === "code" ? options.currency + " " : symbols[options.currency] ?? options.currency + " ";
+                    text = language(this._locale) === "pt" ? `${symbol} ${text}` : symbol + text;
+                }
+                if (options.style === "unit" && options.unit) text += " " + options.unit;
+                const negative = number < 0 && Number(text.replace(/[^\d]/g, "")) !== 0;
+                return (negative ? "-" : options.signDisplay === "always" || (options.signDisplay === "exceptZero" && number > 0) ? "+" : "") + text;
+            }
+            static supportedLocalesOf(locales) { return [].concat(locales ?? []).map(String); }
+        }
+
+        function fields(date, utc) {
+            const get = (name) => date[(utc ? "getUTC" : "get") + name]();
+            return { year: get("FullYear"), month: get("Month"), day: get("Date"), weekday: get("Day"), hour: get("Hours"), minute: get("Minutes"), second: get("Seconds") };
+        }
+        class DateTimeFormat {
+            constructor(locales, options = {}) {
+                this._locale = pick(locales);
+                const o = { ...options };
+                const styles = { full: { weekday: "long", year: "numeric", month: "long", day: "numeric" }, long: { year: "numeric", month: "long", day: "numeric" }, medium: { year: "numeric", month: "short", day: "numeric" }, short: { year: "numeric", month: "2-digit", day: "2-digit" } };
+                if (o.dateStyle) Object.assign(o, styles[o.dateStyle] ?? {});
+                if (o.timeStyle) Object.assign(o, { hour: "2-digit", minute: "2-digit" }, o.timeStyle === "short" ? {} : { second: "2-digit" });
+                const any = ["weekday", "year", "month", "day", "hour", "minute", "second"].some((key) => o[key] !== undefined);
+                if (!any) Object.assign(o, { year: "numeric", month: "numeric", day: "numeric" });
+                this._options = o;
+            }
+            resolvedOptions() { return { locale: this._locale, calendar: "gregory", numberingSystem: "latn", timeZone: this._options.timeZone ?? "UTC", ...this._options }; }
+            formatToParts(value) {
+                const o = this._options;
+                const date = value === undefined ? new Date() : new Date(value);
+                if (Number.isNaN(date.getTime())) throw new RangeError("Data inválida.");
+                const f = fields(date, String(o.timeZone ?? "").toUpperCase() === "UTC");
+                const pt = language(this._locale) === "pt";
+                const w = words[pt ? "pt" : "en"];
+                const parts = [];
+                const add = (type, text) => parts.push({ type, value: String(text) });
+                const literal = (text) => parts.push({ type: "literal", value: text });
+                const monthText = o.month === "long" ? w.months[f.month] : o.month === "short" ? w.short[f.month] : o.month === "narrow" ? w.months[f.month][0].toUpperCase() : o.month === "2-digit" ? pad(f.month + 1) : f.month + 1;
+                const dayText = o.day === "2-digit" ? pad(f.day) : f.day;
+                const yearText = o.year === "2-digit" ? pad(f.year % 100) : f.year;
+                const textual = o.month === "long" || o.month === "short";
+                if (o.weekday) {
+                    add("weekday", o.weekday === "long" ? w.days[f.weekday] : w.shortDays[f.weekday]);
+                    if (o.day || o.month || o.year) literal(", ");
+                }
+                if (textual) {
+                    if (pt) {
+                        if (o.day) { add("day", dayText); literal(" de "); }
+                        add("month", monthText);
+                        if (o.year) { literal(" de "); add("year", yearText); }
+                    } else {
+                        add("month", monthText);
+                        if (o.day) { literal(" "); add("day", dayText); }
+                        if (o.year) { literal(o.day ? ", " : " "); add("year", yearText); }
+                    }
+                } else {
+                    const order = pt || this._locale === "en-GB" ? ["day", "month", "year"] : ["month", "day", "year"];
+                    const values = { day: dayText, month: monthText, year: yearText };
+                    const present = order.filter((key) => o[key] !== undefined);
+                    present.forEach((key, index) => { if (index) literal("/"); add(key, values[key]); });
+                }
+                if (o.hour !== undefined || o.minute !== undefined) {
+                    if (parts.length) literal(pt ? ", " : ", ");
+                    const twelve = o.hour12 ?? (o.hourCycle ? o.hourCycle.startsWith("h1") : !pt && this._locale === "en-US");
+                    const hour = twelve ? (f.hour % 12 || 12) : f.hour;
+                    if (o.hour !== undefined) add("hour", o.hour === "2-digit" || (!twelve && o.minute !== undefined) ? pad(hour) : hour);
+                    if (o.minute !== undefined) { if (o.hour !== undefined) literal(":"); add("minute", pad(f.minute)); }
+                    if (o.second !== undefined) { literal(":"); add("second", pad(f.second)); }
+                    if (twelve) { literal(" "); add("dayPeriod", f.hour < 12 ? "AM" : "PM"); }
+                }
+                return parts;
+            }
+            format(value) { return this.formatToParts(value).map((part) => part.value).join(""); }
+            formatRange(start, end) { return `${this.format(start)} – ${this.format(end)}`; }
+            static supportedLocalesOf(locales) { return [].concat(locales ?? []).map(String); }
+        }
+        class PluralRules {
+            constructor(locales, options = {}) { this._locale = pick(locales); this._type = options.type ?? "cardinal"; }
+            resolvedOptions() { return { locale: this._locale, type: this._type, pluralCategories: ["one", "other"] }; }
+            select(value) {
+                const number = Math.abs(Number(value));
+                if (this._type === "ordinal") {
+                    if (language(this._locale) === "pt") return "other";
+                    const ten = number % 10, hundred = number % 100;
+                    return ten === 1 && hundred !== 11 ? "one" : ten === 2 && hundred !== 12 ? "two" : ten === 3 && hundred !== 13 ? "few" : "other";
+                }
+                if (language(this._locale) === "pt") return Math.floor(number) <= 1 && this._locale !== "pt-PT" ? "one" : number === 1 ? "one" : "other";
+                return number === 1 ? "one" : "other";
+            }
+            static supportedLocalesOf(locales) { return [].concat(locales ?? []).map(String); }
+        }
+        const fold = (text, sensitivity) => {
+            let value = String(text);
+            if (sensitivity === "base" || sensitivity === "accent") value = value.toLowerCase();
+            if (sensitivity === "base") value = value.normalize("NFD").replace(/[̀-ͯ]/g, "");
+            return value;
+        };
+        class Collator {
+            constructor(locales, options = {}) {
+                this._locale = pick(locales);
+                this._options = options;
+                this.compare = (a, b) => {
+                    let left = fold(a, options.sensitivity), right = fold(b, options.sensitivity);
+                    if (options.numeric) {
+                        const split = (text) => text.split(/(\d+)/).map((part, index) => index % 2 ? Number(part) : part);
+                        const x = split(left), y = split(right);
+                        for (let index = 0; index < Math.min(x.length, y.length); index++) {
+                            if (x[index] !== y[index]) return x[index] < y[index] ? -1 : 1;
+                        }
+                        return x.length - y.length;
+                    }
+                    left = left.normalize("NFD"); right = right.normalize("NFD");
+                    const plainLeft = left.toLowerCase(), plainRight = right.toLowerCase();
+                    if (plainLeft !== plainRight) return plainLeft < plainRight ? -1 : 1;
+                    return left === right ? 0 : left < right ? 1 : -1;
+                };
+            }
+            resolvedOptions() { return { locale: this._locale, usage: "sort", sensitivity: "variant", ...this._options }; }
+            static supportedLocalesOf(locales) { return [].concat(locales ?? []).map(String); }
+        }
+        class RelativeTimeFormat {
+            constructor(locales, options = {}) { this._locale = pick(locales); this._options = options; }
+            format(value, unit) {
+                const w = words[language(this._locale)];
+                const name = String(unit).replace(/s$/, "");
+                const forms = w.units[name];
+                if (!forms) throw new RangeError("Unidade inválida.");
+                const number = Number(value);
+                if (this._options.numeric === "auto" && name === "day" && Math.abs(number) <= 1) {
+                    const pt = language(this._locale) === "pt";
+                    return number === 0 ? (pt ? "hoje" : "today") : number > 0 ? (pt ? "amanhã" : "tomorrow") : (pt ? "ontem" : "yesterday");
+                }
+                const amount = Math.abs(number);
+                const text = `${new NumberFormat(this._locale).format(amount)} ${amount === 1 ? forms[0] : forms[1]}`;
+                return number < 0 || Object.is(number, -0) ? w.past(text) : w.future(text);
+            }
+            formatToParts(value, unit) { return [{ type: "literal", value: this.format(value, unit) }]; }
+            resolvedOptions() { return { locale: this._locale, style: "long", numeric: "always", ...this._options }; }
+        }
+        class ListFormat {
+            constructor(locales, options = {}) { this._locale = pick(locales); this._options = options; }
+            format(list) {
+                const items = Array.from(list, String);
+                const w = words[language(this._locale)];
+                const last = this._options.type === "disjunction" ? w.listOr : w.list;
+                if (items.length <= 1) return items.join("");
+                if (items.length === 2) return items[0] + last.replace(/^, /, " ") + items[1];
+                return items.slice(0, -1).join(", ") + last + items[items.length - 1];
+            }
+        }
+        class Locale {
+            constructor(tag) {
+                const [languageCode, ...rest] = String(tag).split(/[-_]/);
+                this.language = languageCode.toLowerCase();
+                this.region = rest.find((part) => /^[A-Za-z]{2}$|^\d{3}$/.test(part))?.toUpperCase();
+                this.baseName = this.region ? `${this.language}-${this.region}` : this.language;
+            }
+            maximize() { return this; }
+            minimize() { return this; }
+            toString() { return this.baseName; }
+        }
+        class DisplayNames {
+            constructor(locales, options = {}) { this._options = options; }
+            of(code) { return String(code); }
+        }
+        class Segmenter {
+            constructor(locales, options = {}) { this._granularity = options.granularity ?? "grapheme"; }
+            segment(text) {
+                const value = String(text);
+                const pieces = this._granularity === "word" ? value.split(/(\s+)/).filter(Boolean) : this._granularity === "sentence" ? value.split(/(?<=[.!?])\s+/) : Array.from(value);
+                let index = 0;
+                return pieces.map((segment) => { const item = { segment, index, input: value, isWordLike: /\w/.test(segment) }; index += segment.length; return item; });
+            }
+        }
+        return {
+            NumberFormat, DateTimeFormat, PluralRules, Collator, RelativeTimeFormat, ListFormat, Locale, DisplayNames, Segmenter,
+            getCanonicalLocales: (locales) => [].concat(locales ?? []).map((tag) => new Locale(tag).baseName),
+            supportedValuesOf: () => [],
+        };
+    })();
+    if (typeof global.Intl === "undefined") {
+        global.Intl = IntlShim;
+        const define = (prototype, name, value) => Object.defineProperty(prototype, name, { value, writable: true, configurable: true });
+        define(Number.prototype, "toLocaleString", function (locales, options) { return new IntlShim.NumberFormat(locales, options).format(this); });
+        define(Date.prototype, "toLocaleString", function (locales, options) {
+            return new IntlShim.DateTimeFormat(locales, options ?? { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" }).format(this);
+        });
+        define(Date.prototype, "toLocaleDateString", function (locales, options) { return new IntlShim.DateTimeFormat(locales, options).format(this); });
+        define(Date.prototype, "toLocaleTimeString", function (locales, options) {
+            return new IntlShim.DateTimeFormat(locales, options ?? { hour: "numeric", minute: "2-digit", second: "2-digit" }).format(this);
+        });
+        define(String.prototype, "localeCompare", function (other, locales, options) { return new IntlShim.Collator(locales, options).compare(this, other); });
+    }
+
     const screen = {
         width: 1920, height: 1080, availWidth: 1920, availHeight: 1080, colorDepth: 24, pixelDepth: 24,
         orientation: { type: "landscape-primary", angle: 0, addEventListener() {}, removeEventListener() {} },

@@ -1532,12 +1532,12 @@ fn paint(
             *flag = true;
         }
     }
-    let order = (0..page.commands.len())
-        .filter(|&index| !pinned.get(index).copied().unwrap_or(false))
-        .map(|index| (index, browser.scroll))
-        .chain(page.fixed.iter().flat_map(|&(start, end)| {
-            (start..end.min(page.commands.len())).map(|index| (index, 0))
-        }));
+    // Layout already put commands in stacking order; fixed ones only
+    // ignore the scroll.
+    let order = (0..page.commands.len()).map(|index| {
+        let fixed = pinned.get(index).copied().unwrap_or(false);
+        (index, if fixed { 0 } else { browser.scroll })
+    });
     for (index, scroll) in order {
         let command = &page.commands[index];
         let bounds = match command {

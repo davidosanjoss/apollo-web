@@ -99,7 +99,7 @@ cargo run --locked -p apollo-cli --features desktop -- check-javascript
 cargo run --locked -p apollo-cli --features desktop -- window-js http://127.0.0.1:8765/javascript-local.html
 ```
 
-Os scripts da página rodam na ordem do documento: primeiro os bloqueantes, depois `defer`, depois `async`, e então `DOMContentLoaded` e `load`. Scripts e módulos externos vêm de qualquer origem HTTPS pública que o escudo não bloqueie, com até 1 MiB por arquivo e 6 MiB por página. Erros de um script são relatados e não param os demais. Com `APOLLO_JS_LOG=1`, o navegador escreve esses erros no terminal.
+Os scripts da página rodam na ordem do documento: primeiro os bloqueantes, depois `defer`, depois `async`, e então `DOMContentLoaded` e `load`. Scripts e módulos externos vêm de qualquer origem HTTPS pública que o escudo não bloqueie, com até 4 MiB por arquivo e 16 MiB por página. Erros de um script são relatados e não param os demais. Com `APOLLO_JS_LOG=1`, o navegador escreve esses erros no terminal.
 
 O DOM oferece a árvore completa: criar, inserir, mover, clonar e remover nós, `innerHTML`, `outerHTML`, `insertAdjacentHTML`, atributos, `classList`, `dataset`, `style`, fragmentos, `template`, `querySelector` com o subconjunto CSS do motor e algumas pseudoclasses extras, e `closest`/`matches`. Eventos têm captura, borbulhamento, `preventDefault`, `stopPropagation` e atributos como `onclick="..."`. Há `MutationObserver`, `IntersectionObserver` e `ResizeObserver`, `setTimeout`, `setInterval`, `requestAnimationFrame`, `URL`, `URLSearchParams`, `TextEncoder`, `AbortController`, `location`, `history` com `pushState`, `navigator`, `matchMedia` e `getComputedStyle` simplificado.
 

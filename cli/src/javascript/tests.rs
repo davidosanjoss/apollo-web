@@ -785,3 +785,100 @@ fn message_handlers_run_once_per_message() {
     assert_eq!(text.matches('+').count(), 2, "{text}");
     assert!(!text.contains("never"), "{text}");
 }
+
+#[test]
+fn intl_formats_numbers_dates_and_plurals_in_portuguese_and_english() {
+    let (nodes, session) = start(
+        r#"
+        <p id=result></p>
+        <script>
+            const date = new Date(Date.UTC(2026, 10, 27, 15, 5));
+            const utc = { timeZone: "UTC" };
+            document.getElementById("result").textContent = [
+                new Intl.NumberFormat("pt-BR").format(1234567.891),
+                new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(1234.5),
+                new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(-9.9),
+                new Intl.NumberFormat("en", { style: "percent" }).format(0.256),
+                new Intl.NumberFormat("en", { notation: "compact" }).format(15300),
+                new Intl.DateTimeFormat("pt-BR", { ...utc, dateStyle: "long" }).format(date),
+                new Intl.DateTimeFormat("en-US", { ...utc, month: "short", day: "numeric", year: "numeric" }).format(date),
+                date.toLocaleDateString("pt-BR", utc),
+                new Intl.DateTimeFormat("en-US", { ...utc, hour: "numeric", minute: "2-digit" }).format(date),
+                new Intl.PluralRules("en").select(1) + "/" + new Intl.PluralRules("en", { type: "ordinal" }).select(22),
+                new Intl.RelativeTimeFormat("pt-BR").format(-3, "days"),
+                new Intl.ListFormat("en").format(["a", "b", "c"]),
+                ["é", "e", "f"].sort(new Intl.Collator("pt").compare).join(""),
+                (1234.5).toLocaleString("en-US"),
+            ].join(" | ");
+        </script>
+    "#,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        render_text(&nodes),
+        "1.234.567,891 | $1,234.50 | -R$\u{a0}9,90 | 26% | 15K | 27 de novembro de 2026 | Nov 27, 2026 | 27/11/2026 | 3:05 PM | one/two | há 3 dias | a, b, and c | eéf | 1,234.5"
+    );
+}
+
+#[test]
+fn tree_walkers_follow_what_to_show_and_filters() {
+    let (nodes, session) = start(
+        r##"
+        <div id=root><p>a<b>b</b></p><!-- c --><span class=skip>d<i>e</i></span><em>f</em></div>
+        <span id=result></span>
+        <script>
+            const root = document.getElementById("root");
+            const names = (walker) => { const out = []; let node; while ((node = walker.nextNode())) out.push(node.nodeName === "#text" ? node.data : node.nodeName); return out.join(","); };
+            const all = names(document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT));
+            const text = names(document.createTreeWalker(root, NodeFilter.SHOW_TEXT));
+            const rejected = names(document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+                acceptNode: (node) => node.className === "skip" ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+            }));
+            const iterator = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT, (node) => node.nodeName === "I" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP);
+            document.getElementById("result").textContent = [all, text, rejected, iterator.nextNode()?.nodeName, iterator.nextNode()].join(" | ");
+        </script>
+    "##,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        render_text(&nodes).ends_with("P,B,SPAN,I,EM | a,b,d,e,f | P,B,EM | I |"),
+        "{}",
+        render_text(&nodes)
+    );
+}
+
+#[test]
+fn cssom_rules_reach_layout_without_changing_the_dom_text() {
+    let (mut nodes, session) = start(
+        r#"
+        <style id=css>.a { color: red }</style>
+        <p class=b>x</p>
+        <script>
+            const style = document.getElementById("css");
+            style.sheet.insertRule(".b { display: none }", 1);
+            const constructed = new CSSStyleSheet();
+            constructed.replaceSync(".c { width: 10px }");
+            document.adoptedStyleSheets = [constructed];
+            document.body.setAttribute("data-rules", style.sheet.cssRules.length + ":" + style.textContent + ":" + document.styleSheets.length);
+        </script>
+    "#,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    let tree = format!("{nodes:?}");
+    assert!(tree.contains("2:.a { color: red }:1"), "{tree}");
+    assert!(
+        tree.contains(".a { color: red }\\n.b { display: none }"),
+        "{tree}"
+    );
+    assert!(tree.contains(".c { width: 10px }"), "{tree}");
+    // Layout applies the inserted rule: the paragraph is hidden.
+    let page =
+        apollo_engine::layout::layout_with_assets(&nodes, Default::default(), 800, |word, _, _| {
+            word.len() as i32 * 8
+        });
+    assert!(!format!("{:?}", page.commands).contains("\"x\""));
+    let _ = session.observe(&mut nodes);
+}

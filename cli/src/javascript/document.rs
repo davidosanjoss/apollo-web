@@ -43,6 +43,9 @@ struct Slot {
     children: Vec<u32>,
 }
 
+/// Largest CSS a script may install through CSSOM, per sheet.
+const MAX_SHEET: usize = 2 * 1024 * 1024;
+
 pub(super) struct Document {
     slots: Vec<Slot>,
     /// Set when the tree the layout sees changed since the last commit.
@@ -59,6 +62,12 @@ pub(super) struct Document {
     /// `<canvas>` elements with a drawing surface, exported to layout with
     /// an internal attribute that names their bitmap.
     canvases: std::collections::HashSet<u32>,
+    /// CSS of `<style>` elements whose rules scripts edited through CSSOM,
+    /// exported in place of their text.
+    sheets: HashMap<u32, String>,
+    /// Constructed sheets in `document.adoptedStyleSheets`, exported as a
+    /// last stylesheet.
+    adopted: String,
 }
 
 impl Document {
@@ -71,6 +80,8 @@ impl Document {
             }],
             changed: false,
             canvases: std::collections::HashSet::new(),
+            sheets: HashMap::new(),
+            adopted: String::new(),
             generation: 0,
             order: Vec::new(),
             geometry: HashMap::new(),
@@ -143,9 +154,41 @@ impl Document {
 
     pub fn snapshot(&mut self) -> Vec<Node> {
         let mut order = Vec::new();
-        let nodes = self.export_children(DOCUMENT, &mut order);
+        let mut nodes = self.export_children(DOCUMENT, &mut order);
         self.order = order;
+        // After `order` is taken, so element handles still line up with it.
+        if !self.adopted.is_empty() {
+            nodes.push(Node::Text(String::new()));
+            nodes.push(Node::Element {
+                name: "style".into(),
+                attrs: Vec::new(),
+                children: vec![Node::Text(self.adopted.clone())],
+            });
+        }
         nodes
+    }
+
+    /// Replaces the CSS layout sees for a `<style>` element.
+    pub fn set_sheet(&mut self, handle: u32, css: String) -> bool {
+        if self.name(handle).as_deref() != Some("style") || css.len() > MAX_SHEET {
+            return false;
+        }
+        self.sheets.insert(handle, css);
+        self.touch(handle);
+        true
+    }
+
+    /// Sets the CSS of the constructed sheets the document adopted.
+    pub fn set_adopted(&mut self, css: String) -> bool {
+        if css.len() > MAX_SHEET {
+            return false;
+        }
+        if self.adopted != css {
+            self.adopted = css;
+            self.generation += 1;
+            self.changed = true;
+        }
+        true
     }
 
     fn export_children(&self, handle: u32, order: &mut Vec<u32>) -> Vec<Node> {
@@ -170,10 +213,14 @@ impl Document {
                         handle.to_string(),
                     ));
                 }
+                let mut children = self.export_children(handle, order);
+                if let Some(css) = self.sheets.get(&handle) {
+                    children = vec![Node::Text(css.clone())];
+                }
                 Some(Node::Element {
                     name: name.clone(),
                     attrs,
-                    children: self.export_children(handle, order),
+                    children,
                 })
             }
             Data::Document => None,
@@ -198,6 +245,10 @@ impl Document {
             }
         }
         walk(nodes, &mut addresses);
+        // The adopted sheets' `<style>`, exported last, has no handle.
+        if !self.adopted.is_empty() {
+            addresses.pop();
+        }
         if addresses.len() != self.order.len() {
             return;
         }

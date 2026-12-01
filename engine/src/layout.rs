@@ -421,17 +421,23 @@ struct Context {
     z: i32,
 }
 
-/// Applies `z-index`: within each stacking context, child contexts with a
-/// positive `z-index` paint after everything else, lowest first, keeping
-/// document order among equals. Negative values stay in place, since moving
-/// them before the parent would put them under the page background.
+/// Paint order of CSS stacking: within each context, children with a
+/// negative `z-index` paint right after the context's own background, then
+/// the flow, then positioned children with `z-index` 0 or `auto` in document
+/// order, then positive ones, lowest first.
 fn stack(page: &mut Page, mut contexts: Vec<Context>) {
-    if !contexts.iter().any(|context| context.z > 0) {
+    if contexts.is_empty() {
         return;
     }
     contexts.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     let mut order = Vec::with_capacity(page.commands.len());
-    emit(0, page.commands.len(), &contexts, &mut order);
+    emit(
+        &page.commands,
+        0,
+        page.commands.len(),
+        &contexts,
+        &mut order,
+    );
     if order.len() != page.commands.len() {
         return;
     }
@@ -464,7 +470,16 @@ fn stack(page: &mut Page, mut contexts: Vec<Context>) {
 
 /// Appends the commands in `start..end` in paint order. `contexts` holds
 /// the contexts inside that range, outer ones before those they contain.
-fn emit(start: usize, end: usize, contexts: &[Context], order: &mut Vec<usize>) {
+fn emit(
+    commands: &[Paint],
+    start: usize,
+    end: usize,
+    contexts: &[Context],
+    order: &mut Vec<usize>,
+) {
+    let mut base = Vec::new();
+    let mut below: Vec<(i32, Vec<usize>)> = Vec::new();
+    let mut level: Vec<usize> = Vec::new();
     let mut raised: Vec<(i32, Vec<usize>)> = Vec::new();
     let mut cursor = start;
     let mut index = 0;
@@ -479,26 +494,57 @@ fn emit(start: usize, end: usize, contexts: &[Context], order: &mut Vec<usize>) 
             index += 1 + nested;
             continue;
         }
-        order.extend(cursor..child.start);
+        base.extend(cursor..child.start);
         let mut own = Vec::new();
         emit(
+            commands,
             child.start,
             child.end,
             &contexts[index + 1..index + 1 + nested],
             &mut own,
         );
-        if child.z > 0 {
-            raised.push((child.z, own));
-        } else {
-            order.extend(own);
+        match child.z {
+            z if z < 0 => below.push((z, own)),
+            0 => level.extend(own),
+            z => raised.push((z, own)),
         }
         cursor = child.end;
         index += 1 + nested;
     }
-    order.extend(cursor..end);
+    base.extend(cursor..end);
+    // The context's background: its own fill, or for the page the fills
+    // that span its whole width (html and body backgrounds).
+    let width = commands
+        .iter()
+        .map(|command| bounds_of(command).width)
+        .max()
+        .unwrap_or(0);
+    let background = base
+        .iter()
+        .take_while(|&&index| {
+            matches!(commands[index], Paint::Fill(bounds, _)
+                if start != 0 && index == start || start == 0 && bounds.width >= width && bounds.width > 0)
+        })
+        .count();
+    order.extend(&base[..background]);
+    below.sort_by_key(|(z, _)| *z);
+    for (_, own) in below {
+        order.extend(own);
+    }
+    order.extend(&base[background..]);
+    order.extend(level);
     raised.sort_by_key(|(z, _)| *z);
     for (_, own) in raised {
         order.extend(own);
+    }
+}
+
+fn bounds_of(command: &Paint) -> Rect {
+    match command {
+        Paint::Fill(bounds, _)
+        | Paint::Text { bounds, .. }
+        | Paint::Image { bounds, .. }
+        | Paint::Control { bounds, .. } => *bounds,
     }
 }
 
@@ -707,15 +753,16 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         // contexts that are reordered once the page is laid out.
         // Partial opacity also forms a context, so raised children stay
         // inside the faded group.
-        let context = if style.fixed && self.sheet.keep_fixed {
-            Some(style.z_index.unwrap_or(0))
-        } else if style.position != Position::Static && style.z_index.is_some() {
-            style.z_index
-        } else if style.opacity < 255 {
-            Some(0)
-        } else {
-            None
-        };
+        // Positioned boxes without a z-index paint with the z-index 0
+        // layer, after the flow; they are grouped here like contexts.
+        let context =
+            if (style.fixed && self.sheet.keep_fixed) || style.position != Position::Static {
+                Some(style.z_index.unwrap_or(0))
+            } else if style.opacity < 255 {
+                Some(0)
+            } else {
+                None
+            };
         let start = self.page.commands.len();
         if self.recorded.is_none() {
             self.place(node, element, style, link, line, row_item);
@@ -2304,13 +2351,16 @@ mod tests {
                 (name, *alpha)
             })
             .collect();
+        // Opacity paints like a positioned box with z-index 0: after the flow.
+        let mut alpha = alpha;
+        alpha.sort();
         assert_eq!(
             alpha,
             [
                 ("Color(0, 0, 0)".into(), 64),
-                ("texto".into(), 128),
                 ("Color(0, 255, 0)".into(), 128),
                 ("opaco".into(), 255),
+                ("texto".into(), 128),
             ]
         );
     }

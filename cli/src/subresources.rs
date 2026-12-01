@@ -15,11 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MAX_WIRE: u64 = 26 * 1024 * 1024;
+pub const MAX_WIRE: u64 = 48 * 1024 * 1024;
 const MAX_CSS: usize = 128 * 1024;
 /// Bytes per external script and for all scripts of one document.
-pub const MAX_SCRIPT: usize = 1024 * 1024;
-pub const SCRIPT_BUDGET: usize = 6 * 1024 * 1024;
+pub const MAX_SCRIPT: usize = 4 * 1024 * 1024;
+pub const SCRIPT_BUDGET: usize = 16 * 1024 * 1024;
 /// Compressed bytes per image and for all subresources of one document.
 const MAX_IMAGE: usize = 512 * 1024;
 const BATCH_BUDGET: usize = 12 * 1024 * 1024;
@@ -101,16 +101,20 @@ pub fn fetch(
                     if deadline <= Instant::now() {
                         break;
                     }
+                    // Scripts draw on their own budget, so large bundles
+                    // reserved in flight do not crowd out images and CSS.
                     let reserve = |(total, scripts): &mut (usize, usize)| {
-                        let limit = (*total).min(match resource.kind {
+                        let budget = if resource.kind == ResourceKind::Script {
+                            scripts
+                        } else {
+                            total
+                        };
+                        let limit = (*budget).min(match resource.kind {
                             ResourceKind::Css => MAX_CSS,
                             ResourceKind::Image => MAX_IMAGE,
-                            ResourceKind::Script => MAX_SCRIPT.min(*scripts),
+                            ResourceKind::Script => MAX_SCRIPT,
                         });
-                        *total -= limit;
-                        if resource.kind == ResourceKind::Script {
-                            *scripts -= limit;
-                        }
+                        *budget -= limit;
                         limit
                     };
                     let Ok(limit) = budgets.lock().map(|mut budgets| reserve(&mut budgets)) else {
@@ -124,9 +128,10 @@ pub fn fetch(
                         .ok();
                     let unused = limit - body.as_ref().map_or(0, Vec::len);
                     if let Ok(mut budgets) = budgets.lock() {
-                        budgets.0 += unused;
                         if resource.kind == ResourceKind::Script {
                             budgets.1 += unused;
+                        } else {
+                            budgets.0 += unused;
                         }
                     }
                     if let (Some(body), Ok(mut results)) = (body, results.lock()) {

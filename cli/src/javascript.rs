@@ -28,10 +28,10 @@ use timers::Timers;
 
 const ADAPTER: &str = include_str!("javascript/dom.js");
 /// Time for one script while the page loads, and for all of them.
-const SCRIPT_DEADLINE: Duration = Duration::from_millis(1500);
-const LOAD_DEADLINE: Duration = Duration::from_secs(6);
+const SCRIPT_DEADLINE: Duration = Duration::from_secs(3);
+const LOAD_DEADLINE: Duration = Duration::from_secs(12);
 /// Time for one event: a click, timers, a response, scrolling.
-const EVENT_DEADLINE: Duration = Duration::from_millis(400);
+const EVENT_DEADLINE: Duration = Duration::from_secs(2);
 pub const HEAP_LIMIT: usize = 192 * 1024 * 1024;
 /// Synchronous layouts a script may cause per task by reading geometry.
 const LAYOUTS_PER_TASK: u32 = 24;
@@ -592,6 +592,14 @@ fn install_natives<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result
     native!("now", |s| s.started.elapsed().as_secs_f64() * 1000.0);
     native!("random", |_s, count: u32| random_hex(count));
     native!("btoa", |_s, text: String| btoa(&text));
+    native!("setSheet", |s, handle: u32, css: String| s
+        .document
+        .borrow_mut()
+        .set_sheet(handle, css));
+    native!("setAdopted", |s, css: String| s
+        .document
+        .borrow_mut()
+        .set_adopted(css));
     native!("cssColor", |_s, value: String| {
         apollo_engine::layout::parse_color(&value).map(|(color, alpha)| {
             vec![
