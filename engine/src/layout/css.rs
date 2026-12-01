@@ -10,7 +10,7 @@ use selector::{Key, Selector};
 
 /// Selectors kept after parsing; large news portals ship a few thousand.
 const MAX_RULES: usize = 8192;
-const PROPERTY_COUNT: usize = 59;
+const PROPERTY_COUNT: usize = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Width {
@@ -137,6 +137,8 @@ pub(super) struct Style {
     pub(super) flex_column: bool,
     /// `flex-wrap: wrap`: row items that do not fit start a new line.
     pub(super) flex_wrap: bool,
+    /// `z-index` on a positioned box; `None` is `auto`.
+    pub(super) z_index: Option<i32>,
     pub(super) gap: i32,
     pub(super) flex_grow: i32,
     pub(super) zero_basis: bool,
@@ -210,6 +212,7 @@ impl Default for Style {
             border_box: false,
             flex_column: false,
             flex_wrap: false,
+            z_index: None,
             gap: 0,
             flex_grow: 0,
             zero_basis: false,
@@ -256,6 +259,7 @@ enum Property {
     BoxSizing(bool),
     FlexColumn(bool),
     FlexWrap(bool),
+    ZIndex(Option<i32>),
     Gap(i32),
     FlexGrow(i32),
     ZeroBasis(bool),
@@ -337,6 +341,7 @@ impl Property {
             Self::MaskFit(_) => 56,
             Self::MaskPlace(_) => 57,
             Self::FlexWrap(_) => 58,
+            Self::ZIndex(_) => 59,
         }
     }
 
@@ -354,6 +359,7 @@ impl Property {
             Self::BoxSizing(value) => style.border_box = value,
             Self::FlexColumn(value) => style.flex_column = value,
             Self::FlexWrap(value) => style.flex_wrap = value,
+            Self::ZIndex(value) => style.z_index = value,
             Self::Gap(value) => style.gap = value,
             Self::FlexGrow(value) => style.flex_grow = value,
             Self::ZeroBasis(value) => style.zero_basis = value,
@@ -1075,6 +1081,10 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
         "flex-grow" => Property::FlexGrow(growth(value)?),
         "column-gap" | "grid-column-gap" => Property::Gap(px(value, 0, 256)?),
         "flex-wrap" => Property::FlexWrap(value.starts_with("wrap")),
+        "z-index" if value == "auto" => Property::ZIndex(None),
+        "z-index" => Property::ZIndex(Some(
+            value.parse::<i64>().ok()?.clamp(-1_000_000, 1_000_000) as i32,
+        )),
         "flex-flow" => {
             let words: Vec<&str> = value.split_ascii_whitespace().collect();
             let column = words

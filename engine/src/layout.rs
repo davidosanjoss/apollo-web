@@ -351,6 +351,7 @@ pub fn layout_with_assets(
         viewport: width.clamp(1, 8192),
         absolute_depth: 0,
         recorded: assets.scripting.then(Vec::new),
+        stacking: Vec::new(),
         preceding: None,
         viewport_height,
     };
@@ -383,6 +384,8 @@ pub fn layout_with_assets(
             })
             .collect();
     }
+    let stacking = std::mem::take(&mut state.stacking);
+    stack(&mut state.page, stacking);
     state.page.height = state.page.commands.iter().fold(state.y, |height, command| {
         let bounds = match command {
             Paint::Fill(bounds, _)
@@ -393,6 +396,92 @@ pub fn layout_with_assets(
         height.max((bounds.y + bounds.height).min(MAX_LAYOUT_EXTENT))
     });
     state.page
+}
+
+/// The paint commands of a stacking context and its `z-index`.
+#[derive(Clone, Copy)]
+struct Context {
+    start: usize,
+    end: usize,
+    z: i32,
+}
+
+/// Applies `z-index`: within each stacking context, child contexts with a
+/// positive `z-index` paint after everything else, lowest first, keeping
+/// document order among equals. Negative values stay in place, since moving
+/// them before the parent would put them under the page background.
+fn stack(page: &mut Page, mut contexts: Vec<Context>) {
+    if !contexts.iter().any(|context| context.z > 0) {
+        return;
+    }
+    contexts.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    let mut order = Vec::with_capacity(page.commands.len());
+    emit(0, page.commands.len(), &contexts, &mut order);
+    if order.len() != page.commands.len() {
+        return;
+    }
+    let mut position = vec![0; order.len()];
+    for (new, &old) in order.iter().enumerate() {
+        position[old] = new;
+    }
+    // A fixed range is a context, so it moves as one block.
+    page.fixed.retain_mut(|(start, end)| {
+        let Some(&first) = position.get(*start) else {
+            return false;
+        };
+        let contiguous = (*start..*end).all(|old| position[old] == first + (old - *start));
+        *end = first + (*end - *start);
+        *start = first;
+        contiguous
+    });
+    let mut commands: Vec<Option<Paint>> = std::mem::take(&mut page.commands)
+        .into_iter()
+        .map(Some)
+        .collect();
+    page.commands = order
+        .into_iter()
+        .filter_map(|old| commands[old].take())
+        .collect();
+}
+
+/// Appends the commands in `start..end` in paint order. `contexts` holds
+/// the contexts inside that range, outer ones before those they contain.
+fn emit(start: usize, end: usize, contexts: &[Context], order: &mut Vec<usize>) {
+    let mut raised: Vec<(i32, Vec<usize>)> = Vec::new();
+    let mut cursor = start;
+    let mut index = 0;
+    while index < contexts.len() {
+        let child = contexts[index];
+        // Contexts nested in this child come right after it.
+        let nested = contexts[index + 1..]
+            .iter()
+            .take_while(|inner| inner.start < child.end)
+            .count();
+        if child.start < cursor || child.end > end {
+            index += 1 + nested;
+            continue;
+        }
+        order.extend(cursor..child.start);
+        let mut own = Vec::new();
+        emit(
+            child.start,
+            child.end,
+            &contexts[index + 1..index + 1 + nested],
+            &mut own,
+        );
+        if child.z > 0 {
+            raised.push((child.z, own));
+        } else {
+            order.extend(own);
+        }
+        cursor = child.end;
+        index += 1 + nested;
+    }
+    order.extend(cursor..end);
+    raised.sort_by_key(|(z, _)| *z);
+    for (_, own) in raised {
+        order.extend(own);
+    }
 }
 
 /// The nodes before `node` in `nodes`, which contains it.
@@ -496,6 +585,8 @@ struct Layout<'a, 'nodes, F> {
     absolute_depth: usize,
     /// Element boxes for scripts, when scripting.
     recorded: Option<Vec<Recorded>>,
+    /// Stacking contexts met so far, for `z-index`.
+    stacking: Vec<Context>,
     /// Siblings before a flex or grid item laid out on its own, for `+`/`~`.
     preceding: Option<&'nodes [Node]>,
     viewport_height: i32,
@@ -594,12 +685,24 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         line: &mut Line,
         row_item: bool,
     ) {
-        if self.recorded.is_none() {
-            return self.place(node, element, style, link, line, row_item);
-        }
+        // Positioned boxes with a `z-index`, and fixed ones, form stacking
+        // contexts that are reordered once the page is laid out.
+        let context = if style.fixed && self.sheet.keep_fixed {
+            Some(style.z_index.unwrap_or(0))
+        } else if style.position != Position::Static {
+            style.z_index
+        } else {
+            None
+        };
         let start = self.page.commands.len();
+        if self.recorded.is_none() {
+            self.place(node, element, style, link, line, row_item);
+            self.stacking_context(start, context);
+            return;
+        }
         let (top, left, right) = (self.y, line.left, line.right);
         self.place(node, element, style, link, line, row_item);
+        self.stacking_context(start, context);
         let block = !matches!(style.display, Display::Inline) || row_item;
         let frame = Rect {
             x: left,
@@ -617,6 +720,16 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 end,
                 frame,
             });
+        }
+    }
+
+    fn stacking_context(&mut self, start: usize, z: Option<i32>) {
+        let end = self.page.commands.len();
+        if let Some(z) = z
+            && end > start
+            && self.stacking.len() < 4096
+        {
+            self.stacking.push(Context { start, end, z });
         }
     }
 
@@ -2108,6 +2221,31 @@ mod tests {
             command,
             Paint::Fill(bounds, Color(255, 0, 0)) if bounds.width == 140
         )));
+    }
+
+    #[test]
+    fn z_index_paints_raised_boxes_last_and_wins_clicks() {
+        let page = page(
+            "<div style='position:relative'>\
+               <div style='position:absolute;top:0;left:0;width:50px;height:20px;z-index:10;background:blue'><a href=menu>menu</a></div>\
+               <div style='position:absolute;top:0;left:0;width:50px;height:20px;z-index:2;background:green'></div>\
+               <div style='height:20px;background:red'><a href=page>page</a></div>\
+             </div>",
+            200,
+        );
+        let fills: Vec<Color> = page
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Paint::Fill(bounds, color) if bounds.width > 0 => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fills,
+            [Color(255, 0, 0), Color(0, 128, 0), Color(0, 0, 255)]
+        );
+        assert_eq!(page.link_at(2, 5), Some("menu"));
     }
 
     #[test]
