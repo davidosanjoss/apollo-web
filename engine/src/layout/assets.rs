@@ -74,6 +74,100 @@ pub struct Assets {
     pub styles: HashMap<String, String>,
     pub images: Vec<Bitmap>,
     pub image_keys: HashMap<String, usize>,
+    /// Images that CSS names in `background-image` and `mask`, by
+    /// [`css_image_key`]: the bitmap and its size in CSS pixels.
+    pub css_images: HashMap<u64, CssImage>,
+    /// CSS image keys already tried, decoded or not, so a page that keeps
+    /// changing does not decode the same broken URL again.
+    pub css_tried: std::collections::HashSet<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CssImage {
+    pub bitmap: usize,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Inline images that CSS may name per page, the longest URL read, and
+/// their decoded RGBA bytes, a budget apart from the page images so photos
+/// cannot crowd out icons.
+pub const MAX_CSS_IMAGES: usize = 64;
+pub const MAX_CSS_IMAGE_URL: usize = 64 * 1024;
+pub const MAX_CSS_IMAGE_BYTES: usize = 1024 * 1024;
+/// What one page may carry in all: page images plus CSS images.
+pub const MAX_PAGE_IMAGES: usize = MAX_IMAGES + MAX_CSS_IMAGES;
+pub const MAX_PAGE_IMAGE_BYTES: usize = MAX_TOTAL_IMAGE_BYTES + MAX_CSS_IMAGE_BYTES;
+
+/// Key of a URL written in CSS. The stylesheet parser sees values in lower
+/// case, so the key ignores case; the renderer decodes the original text.
+pub fn css_image_key(url: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    for byte in url.trim().bytes() {
+        byte.to_ascii_lowercase().hash(&mut hasher);
+    }
+    // Zero means "no image" in styles.
+    hasher.finish().max(1)
+}
+
+/// Collects `url(data:image/...)` references in stylesheet text, in order
+/// and without repeats.
+pub fn css_data_images<'a>(css: &'a str, found: &mut Vec<&'a str>) {
+    let mut rest = css;
+    while found.len() < MAX_CSS_IMAGES
+        && let Some(start) = rest.find("url(")
+    {
+        rest = &rest[start + 4..];
+        let trimmed = rest.trim_start();
+        let (url, after) = match trimmed.chars().next() {
+            Some(quote @ ('"' | '\'')) => match trimmed[1..].find(quote) {
+                Some(end) => (&trimmed[1..1 + end], &trimmed[2 + end..]),
+                None => break,
+            },
+            _ => match trimmed.find(')') {
+                Some(end) => (trimmed[..end].trim_end(), &trimmed[end..]),
+                None => break,
+            },
+        };
+        rest = after;
+        if url.len() <= MAX_CSS_IMAGE_URL
+            && url
+                .get(..11)
+                .is_some_and(|head| head.eq_ignore_ascii_case("data:image/"))
+            && !found.contains(&url)
+        {
+            found.push(url);
+        }
+    }
+}
+
+/// The text of `<style>` elements and `style` attributes, where pages and
+/// their scripts put most inline images.
+pub fn inline_css(nodes: &[Node]) -> Vec<&str> {
+    let mut output = Vec::new();
+    let mut stack: Vec<&Node> = nodes.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        if let Node::Element {
+            name,
+            attrs,
+            children,
+        } = node
+        {
+            if let Some(style) = attr(attrs, "style") {
+                output.push(style);
+            }
+            if name == "style" {
+                output.extend(children.iter().filter_map(|child| match child {
+                    Node::Text(text) => Some(text.as_str()),
+                    _ => None,
+                }));
+            } else if !matches!(name.as_str(), "script" | "template") {
+                stack.extend(children.iter().rev());
+            }
+        }
+    }
+    output
 }
 
 /// Limits for the class and id names a document reports to the shield.

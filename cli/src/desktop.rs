@@ -1551,8 +1551,23 @@ fn paint(
                     )?;
                 }
             }
-            Paint::Image { bitmap, .. } => {
+            Paint::Image { bitmap, tint, .. } => {
                 let bitmap = &page.images[*bitmap];
+                // A CSS mask: the color shows where the image is opaque.
+                let tinted;
+                let rgba = match tint {
+                    Some(Color(red, green, blue)) => {
+                        tinted = bitmap
+                            .rgba
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .flat_map(|pixel| [*red, *green, *blue, pixel[3]])
+                            .collect::<Vec<u8>>();
+                        &tinted
+                    }
+                    None => &bitmap.rgba,
+                };
                 let creator = canvas.texture_creator();
                 let mut texture = creator
                     .create_texture_streaming(
@@ -1563,7 +1578,7 @@ fn paint(
                     .map_err(|error| error.to_string())?;
                 texture.set_blend_mode(sdl2::render::BlendMode::Blend);
                 texture
-                    .update(None, &bitmap.rgba, bitmap.width as usize * 4)
+                    .update(None, rgba, bitmap.width as usize * 4)
                     .map_err(|error| error.to_string())?;
                 canvas.copy(
                     &texture,

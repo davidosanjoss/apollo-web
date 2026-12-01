@@ -1,7 +1,7 @@
 use crate::network::Blocked;
 use apollo_engine::layout::assets::{
-    Assets, Bitmap, MAX_HIDDEN, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_IMAGES, MAX_RESOURCES,
-    MAX_TOTAL_IMAGE_BYTES, Resource, ResourceKind,
+    self as engine_assets, Assets, Bitmap, CssImage, MAX_HIDDEN, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
+    MAX_IMAGES, MAX_RESOURCES, MAX_TOTAL_IMAGE_BYTES, Resource, ResourceKind,
 };
 use apollo_engine::{Node, layout::svg};
 use reqwest::Url;
@@ -267,7 +267,7 @@ pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>, nodes: &[Node]) -> A
         if assets.images.len() >= MAX_IMAGES {
             break;
         }
-        if let Some(bitmap) = vector(inline.markup.as_bytes(), 2.0)
+        if let Some((bitmap, ..)) = vector(inline.markup.as_bytes(), 2.0)
             && decoded + bitmap.rgba.len() <= MAX_TOTAL_IMAGE_BYTES / 4
         {
             decoded += bitmap.rgba.len();
@@ -294,7 +294,120 @@ pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>, nodes: &[Node]) -> A
             _ => {}
         }
     }
+    css_images(&mut assets, nodes);
     assets
+}
+
+/// Decodes the `data:` images that stylesheets name in `background-image`
+/// and `mask`, such as menu arrows and other icons. Runs again when scripts
+/// add styles; URLs already tried are skipped. Returns whether any was added.
+pub fn css_images(assets: &mut Assets, nodes: &[Node]) -> bool {
+    let inline = engine_assets::inline_css(nodes);
+    let mut urls = Vec::new();
+    for css in assets.styles.values().map(String::as_str).chain(inline) {
+        engine_assets::css_data_images(css, &mut urls);
+    }
+    // Icons get a budget of their own, so photos decoded first cannot
+    // crowd them out.
+    let mut decoded: usize = assets
+        .css_images
+        .values()
+        .filter_map(|image| assets.images.get(image.bitmap))
+        .map(|bitmap| bitmap.rgba.len())
+        .sum();
+    let mut added = false;
+    for url in urls {
+        let key = engine_assets::css_image_key(url);
+        if assets.images.len() >= engine_assets::MAX_PAGE_IMAGES
+            || assets.css_tried.len() >= engine_assets::MAX_CSS_IMAGES
+        {
+            break;
+        }
+        if !assets.css_tried.insert(key) {
+            continue;
+        }
+        let Some((bitmap, width, height)) = data_url(url).and_then(|body| {
+            css_image(
+                &body,
+                engine_assets::MAX_CSS_IMAGE_BYTES.saturating_sub(decoded),
+            )
+        }) else {
+            continue;
+        };
+        decoded += bitmap.rgba.len();
+        assets.css_images.insert(
+            key,
+            CssImage {
+                bitmap: assets.images.len(),
+                width,
+                height,
+            },
+        );
+        assets.images.push(bitmap);
+        added = true;
+    }
+    added
+}
+
+/// The bytes of a `data:` URL, base64 or percent-encoded.
+fn data_url(url: &str) -> Option<Vec<u8>> {
+    use base64::{
+        Engine, alphabet,
+        engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+    };
+    let (meta, payload) = url.get(5..)?.split_once(',')?;
+    if meta
+        .rsplit(';')
+        .next()
+        .is_some_and(|last| last.trim().eq_ignore_ascii_case("base64"))
+    {
+        let lenient = GeneralPurpose::new(
+            &alphabet::STANDARD,
+            GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+        );
+        let mut compact = percent_decode(payload.as_bytes());
+        compact.retain(|byte| !byte.is_ascii_whitespace());
+        return lenient.decode(compact).ok();
+    }
+    Some(percent_decode(payload.as_bytes()))
+}
+
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        let byte = input[index];
+        let hex = |offset: usize| {
+            input
+                .get(index + offset)
+                .and_then(|digit| (*digit as char).to_digit(16))
+        };
+        if byte == b'%'
+            && let (Some(high), Some(low)) = (hex(1), hex(2))
+        {
+            output.push((high * 16 + low) as u8);
+            index += 3;
+        } else {
+            // CSS escapes a quote or newline inside url() with a backslash.
+            if byte != b'\\' {
+                output.push(byte);
+            }
+            index += 1;
+        }
+    }
+    output
+}
+
+/// Decodes an image named by CSS and gives its size in CSS pixels. SVGs
+/// are rasterized at twice that size so icons stay sharp.
+fn css_image(body: &[u8], remaining: usize) -> Option<(Bitmap, i32, i32)> {
+    if is_svg(body) {
+        let (bitmap, width, height) = vector(body, 2.0)?;
+        return (bitmap.rgba.len() <= remaining).then_some((bitmap, width, height));
+    }
+    let bitmap = image(body, remaining)?;
+    let (width, height) = (bitmap.width as i32, bitmap.height as i32);
+    Some((bitmap, width, height))
 }
 
 /// Adds an image or stylesheet that a script requested after the page
@@ -340,7 +453,7 @@ fn image(body: &[u8], remaining: usize) -> Option<Bitmap> {
     } else if body.starts_with(&[0xff, 0xd8, 0xff]) {
         jpeg(body)?
     } else if is_svg(body) {
-        let bitmap = vector(body, 1.0)?;
+        let (bitmap, ..) = vector(body, 1.0)?;
         return (bitmap.rgba.len() <= remaining).then_some(bitmap);
     } else {
         return None;
@@ -360,7 +473,7 @@ fn is_svg(body: &[u8]) -> bool {
 /// Rasterizes SVG markup with resvg, at `scale` times its own size and within
 /// the per-image budget. External references never load: `<image>` hrefs
 /// resolve to nothing, so a page cannot make the renderer read local files.
-fn vector(markup: &[u8], scale: f32) -> Option<Bitmap> {
+fn vector(markup: &[u8], scale: f32) -> Option<(Bitmap, i32, i32)> {
     use resvg::{tiny_skia, usvg};
     let options = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
@@ -403,7 +516,10 @@ fn vector(markup: &[u8], scale: f32) -> Option<Bitmap> {
         height,
         rgba,
     };
-    bitmap.valid().then_some(bitmap)
+    let css = |side: f32| (side.round() as i32).clamp(1, 4096);
+    bitmap
+        .valid()
+        .then_some((bitmap, css(size.width()), css(size.height())))
 }
 
 fn source_fits(width: usize, height: usize) -> bool {
@@ -536,6 +652,29 @@ mod tests {
             .write_image_data(&[1, 2, 3, 255, 5, 6, 7, 128])
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn decodes_css_data_images_once() {
+        assert_eq!(data_url("data:text/plain,a%20b").unwrap(), b"a b");
+        assert_eq!(data_url("data:image/png;base64,AQID").unwrap(), [1, 2, 3]);
+        // Padding is optional in data URLs.
+        assert_eq!(data_url("data:;base64,AQI").unwrap(), [1, 2]);
+        assert!(data_url("data:nothing").is_none());
+
+        let svg = "data:image/svg+xml;charset=utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cpath%20d%3D%22M0%200h24v24H0z%22%2F%3E%3C%2Fsvg%3E";
+        let nodes = apollo_engine::parse(&format!(
+            "<style>.a{{mask:url({svg})}}</style><i style=\"background:url('{svg}')\"></i>"
+        ))
+        .unwrap();
+        let mut assets = Assets::default();
+        assert!(css_images(&mut assets, &nodes));
+        let image = assets.css_images[&engine_assets::css_image_key(svg)];
+        assert_eq!((image.width, image.height), (24, 24));
+        assert_eq!(assets.images[image.bitmap].width, 48);
+        assert_eq!(assets.images.len(), 1);
+        // Already tried: nothing new on the next layout.
+        assert!(!css_images(&mut assets, &nodes));
     }
 
     #[test]

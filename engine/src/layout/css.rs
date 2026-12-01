@@ -10,7 +10,7 @@ use selector::{Key, Selector};
 
 /// Selectors kept after parsing; large news portals ship a few thousand.
 const MAX_RULES: usize = 8192;
-const PROPERTY_COUNT: usize = 52;
+const PROPERTY_COUNT: usize = 58;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -93,6 +93,28 @@ pub(super) enum Position {
     Absolute,
 }
 
+/// `background-size` and `mask-size`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Fit {
+    /// The image's own size.
+    #[default]
+    Auto,
+    /// Scaled to fit the box; `cover` draws the same, since images are not
+    /// clipped.
+    Contain,
+    Pixels(i32, Option<i32>),
+}
+
+/// An image CSS draws in a box: `background-image` or `mask-image`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Layer {
+    /// Key from `assets::css_image_key`; zero for none.
+    pub(super) image: u64,
+    pub(super) fit: Fit,
+    /// Horizontal and vertical place: 0 start, 1 center, 2 end.
+    pub(super) place: [u8; 2],
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Style {
     pub(super) display: Display,
@@ -148,6 +170,10 @@ pub(super) struct Style {
     /// Partial `opacity`. Without compositing, a translucent element's own
     /// background is left out, so dimming curtains do not black out the page.
     pub(super) translucent: bool,
+    pub(super) background_image: Layer,
+    /// `mask-image`: the background color shows only where the image is
+    /// opaque, the usual way to tint icons.
+    pub(super) mask: Layer,
 }
 
 impl Style {
@@ -200,6 +226,8 @@ impl Default for Style {
             translate: [None; 2],
             hide_text: false,
             translucent: false,
+            background_image: Layer::default(),
+            mask: Layer::default(),
         }
     }
 }
@@ -243,6 +271,12 @@ enum Property {
     Translate([Option<Width>; 2]),
     HideText(bool),
     Translucent(bool),
+    BackgroundImage(u64),
+    BackgroundFit(Fit),
+    BackgroundPlace([u8; 2]),
+    MaskImage(u64),
+    MaskFit(Fit),
+    MaskPlace([u8; 2]),
 }
 
 impl Property {
@@ -285,6 +319,12 @@ impl Property {
             Self::Translate(_) => 49,
             Self::HideText(_) => 50,
             Self::Translucent(_) => 51,
+            Self::BackgroundImage(_) => 52,
+            Self::BackgroundFit(_) => 53,
+            Self::BackgroundPlace(_) => 54,
+            Self::MaskImage(_) => 55,
+            Self::MaskFit(_) => 56,
+            Self::MaskPlace(_) => 57,
         }
     }
 
@@ -327,6 +367,12 @@ impl Property {
             Self::Translate(value) => style.translate = value,
             Self::HideText(value) => style.hide_text = value,
             Self::Translucent(value) => style.translucent = value,
+            Self::BackgroundImage(value) => style.background_image.image = value,
+            Self::BackgroundFit(value) => style.background_image.fit = value,
+            Self::BackgroundPlace(value) => style.background_image.place = value,
+            Self::MaskImage(value) => style.mask.image = value,
+            Self::MaskFit(value) => style.mask.fit = value,
+            Self::MaskPlace(value) => style.mask.place = value,
         }
     }
 }
@@ -581,7 +627,7 @@ impl Source {
                     .split(',')
                     .any(|selector| matches!(selector.trim(), ":root" | "html" | "body"))
                 {
-                    for item in body.split(';') {
+                    for item in split_declarations(body) {
                         if let Some((name, value)) = item.split_once(':')
                             && let Some(name) = name.trim().strip_prefix("--")
                             && self.variables.len() < 1024
@@ -700,8 +746,7 @@ fn parenthesized(text: &str) -> (&str, &str) {
 }
 
 fn declarations(source: &str, viewport: i32) -> impl Iterator<Item = Property> + '_ {
-    source
-        .split(';')
+    split_declarations(source)
         .filter_map(move |item| {
             let (name, value) = item.split_once(':')?;
             let name = name.trim().to_ascii_lowercase();
@@ -947,9 +992,39 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
                 None,
             ]);
         }
-        "background-color" | "background" if transparent(value) => Property::Background(None),
+        "background" => {
+            let layer = layer(value);
+            let background = if transparent(value) {
+                Some(Property::Background(None))
+            } else {
+                tokens(value)
+                    .find_map(color)
+                    .map(|color| Property::Background(Some(color)))
+            };
+            return Some([
+                background,
+                Some(Property::BackgroundImage(layer.image)),
+                Some(Property::BackgroundPlace(layer.place)),
+                Some(Property::BackgroundFit(layer.fit)),
+            ]);
+        }
+        "mask" | "-webkit-mask" => {
+            let layer = layer(value);
+            return Some([
+                Some(Property::MaskImage(layer.image)),
+                Some(Property::MaskPlace(layer.place)),
+                Some(Property::MaskFit(layer.fit)),
+                None,
+            ]);
+        }
+        "background-image" => Property::BackgroundImage(layer(value).image),
+        "mask-image" | "-webkit-mask-image" => Property::MaskImage(layer(value).image),
+        "background-size" => Property::BackgroundFit(fit(value)?),
+        "mask-size" | "-webkit-mask-size" => Property::MaskFit(fit(value)?),
+        "background-position" => Property::BackgroundPlace(place(tokens(value))),
+        "mask-position" | "-webkit-mask-position" => Property::MaskPlace(place(tokens(value))),
+        "background-color" if transparent(value) => Property::Background(None),
         "background-color" => Property::Background(Some(color(value)?)),
-        "background" => Property::Background(Some(tokens(value).find_map(color)?)),
         "font-size" => Property::Size(font_size(value, viewport)?),
         "flex" => {
             let mut parts = value.split_ascii_whitespace();
@@ -1176,6 +1251,131 @@ fn font_size(value: &str, viewport: i32) -> Option<u16> {
     Some(size.clamp(8, 96) as u16)
 }
 
+/// Splits a block body into declarations at semicolons outside parentheses
+/// and strings, so `url(data:image/svg+xml;charset=utf8,...)` stays whole.
+fn split_declarations(body: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (index, ch) in body.char_indices() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ';') if depth == 0 => {
+                parts.push(&body[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&body[start..]);
+    parts.into_iter()
+}
+
+/// The image, place and size in a `background` or `mask` value. Only the
+/// first layer counts.
+fn layer(value: &str) -> Layer {
+    let first = split_top(value, ',').next().unwrap_or_default();
+    let (main, size) = match split_top(first, '/').collect::<Vec<_>>()[..] {
+        [main, size, ..] => (main, Some(size)),
+        _ => (first, None),
+    };
+    let image = tokens(main)
+        .find_map(|token| {
+            let inner = token.strip_prefix("url(")?.strip_suffix(')')?.trim();
+            let inner = inner
+                .strip_prefix(['"', '\''])
+                .and_then(|inner| inner.strip_suffix(['"', '\'']))
+                .unwrap_or(inner);
+            Some(super::assets::css_image_key(inner))
+        })
+        .unwrap_or(0);
+    // The size follows the slash, before any repeat or box keywords.
+    let fit = size
+        .and_then(|size| {
+            let words: Vec<&str> = tokens(size).take(2).collect();
+            fit(&words.join(" ")).or_else(|| words.first().and_then(|word| fit(word)))
+        })
+        .unwrap_or_default();
+    let words = tokens(main).filter(|token| {
+        matches!(*token, "left" | "right" | "top" | "bottom" | "center") || token.ends_with('%')
+    });
+    Layer {
+        image,
+        fit,
+        place: place(words),
+    }
+}
+
+/// Splits at `separator` outside parentheses.
+fn split_top(value: &str, separator: char) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if ch == separator && depth == 0 => {
+                parts.push(&value[start..index]);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts.into_iter()
+}
+
+fn fit(value: &str) -> Option<Fit> {
+    let mut words = value.split_ascii_whitespace();
+    let first = words.next()?;
+    Some(match first {
+        "contain" | "cover" | "100%" => Fit::Contain,
+        "auto" => Fit::Auto,
+        _ => {
+            let size = |word: &str| {
+                word.strip_suffix("px")
+                    .and_then(|number| number.parse::<f32>().ok())
+                    .filter(|number| number.is_finite() && (1.0..=4096.0).contains(number))
+                    .map(|number| number.round() as i32)
+            };
+            Fit::Pixels(size(first)?, words.next().and_then(size))
+        }
+    })
+}
+
+/// `left top`, `center`, `50% 50%` and the like. A lone keyword names one
+/// axis and centers the other.
+fn place<'a>(words: impl Iterator<Item = &'a str>) -> [u8; 2] {
+    let words: Vec<&str> = words.take(2).collect();
+    let value = |word: &str| match word {
+        "left" | "top" | "0%" | "0" => Some(0),
+        "center" | "50%" => Some(1),
+        "right" | "bottom" | "100%" => Some(2),
+        _ => None,
+    };
+    match words[..] {
+        [] => [0, 0],
+        [only] => match only {
+            "top" | "bottom" => [1, value(only).unwrap_or(0)],
+            _ => [value(only).unwrap_or(0), 1],
+        },
+        [first, second] => {
+            if matches!(first, "top" | "bottom") || matches!(second, "left" | "right") {
+                [value(second).unwrap_or(0), value(first).unwrap_or(0)]
+            } else {
+                [value(first).unwrap_or(0), value(second).unwrap_or(0)]
+            }
+        }
+        _ => [0, 0],
+    }
+}
+
 /// Splits a value at spaces outside parentheses, so `rgb(0 0 0)` stays whole.
 fn tokens(value: &str) -> impl Iterator<Item = &str> {
     let mut depth = 0usize;
@@ -1351,6 +1551,29 @@ mod tests {
             before: Before::Unknown,
         };
         sheet.style(element, &[], Style::default())
+    }
+
+    #[test]
+    fn semicolons_inside_urls_and_strings_do_not_end_declarations() {
+        let parts: Vec<&str> = split_declarations(
+            "mask:url(data:image/svg+xml;charset=utf8,x);content:'a;b';color:red",
+        )
+        .collect();
+        assert_eq!(
+            parts,
+            [
+                "mask:url(data:image/svg+xml;charset=utf8,x)",
+                "content:'a;b'",
+                "color:red"
+            ]
+        );
+        let layer = layer("url(\"a.svg\") no-repeat center / 20px 10px");
+        assert_eq!(layer.image, super::super::assets::css_image_key("A.svg"));
+        assert_eq!(layer.place, [1, 1]);
+        assert_eq!(layer.fit, Fit::Pixels(20, Some(10)));
+        assert_eq!(place(["top"].into_iter()), [1, 0]);
+        assert_eq!(place(["right", "bottom"].into_iter()), [2, 2]);
+        assert_eq!(fit("cover"), Some(Fit::Contain));
     }
 
     #[test]

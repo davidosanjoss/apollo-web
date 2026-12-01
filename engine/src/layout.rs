@@ -8,7 +8,6 @@ pub mod svg;
 use forms::{Control, ControlKind, Form, MAX_CONTROLS};
 
 #[cfg(feature = "serde")]
-use assets::MAX_TOTAL_IMAGE_BYTES;
 use assets::{Assets, Bitmap};
 
 use crate::{Node, html_space};
@@ -22,7 +21,7 @@ const MAX_LAYOUT_EXTENT: i32 = 128 * 1024 * 1024;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Color(pub u8, pub u8, pub u8);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rect {
     pub x: i32,
@@ -62,6 +61,10 @@ pub enum Paint {
         bounds: Rect,
         bitmap: usize,
         link: Option<usize>,
+        /// Draws only the image's alpha, in this color: a CSS mask over a
+        /// background color.
+        #[cfg_attr(feature = "serde", serde(default))]
+        tint: Option<Color>,
     },
     Text {
         bounds: Rect,
@@ -179,14 +182,14 @@ impl Page {
                             && !value.chars().any(char::is_control)
                     })
             })
-            && self.images.len() <= assets::MAX_IMAGES
+            && self.images.len() <= assets::MAX_PAGE_IMAGES
             && self.images.iter().all(Bitmap::valid)
             && self
                 .images
                 .iter()
                 .map(|bitmap| bitmap.rgba.len())
                 .sum::<usize>()
-                <= MAX_TOTAL_IMAGE_BYTES
+                <= assets::MAX_PAGE_IMAGE_BYTES
             && self
                 .links
                 .iter()
@@ -205,6 +208,7 @@ impl Page {
                         bounds,
                         bitmap,
                         link,
+                        ..
                     } => {
                         if *bitmap >= self.images.len()
                             || link.is_some_and(|index| index >= self.links.len())
@@ -334,6 +338,7 @@ pub fn layout_with_assets(
         },
         sheet: &sheet,
         image_keys: &assets.image_keys,
+        css_images: &assets.css_images,
         measure,
         y: 0,
         form: None,
@@ -394,6 +399,42 @@ fn preceding<'a>(nodes: &'a [Node], node: &Node) -> &'a [Node] {
     &nodes[..index.min(nodes.len())]
 }
 
+/// Where a CSS image lands in its box. Images are drawn once and never past
+/// the box, since the renderer does not clip them.
+fn place_layer(bounds: Rect, image: assets::CssImage, layer: css::Layer) -> Option<Rect> {
+    let natural = (
+        f64::from(image.width.max(1)),
+        f64::from(image.height.max(1)),
+    );
+    let fitted = |width: f64, height: f64| {
+        let scale = (f64::from(bounds.width) / width).min(f64::from(bounds.height) / height);
+        (width * scale, height * scale)
+    };
+    let (mut width, mut height) = match layer.fit {
+        css::Fit::Auto => natural,
+        css::Fit::Pixels(width, Some(height)) => (f64::from(width), f64::from(height)),
+        css::Fit::Pixels(width, None) => {
+            (f64::from(width), f64::from(width) * natural.1 / natural.0)
+        }
+        css::Fit::Contain => fitted(natural.0, natural.1),
+    };
+    // Never past the box, keeping the aspect ratio.
+    if width > f64::from(bounds.width) || height > f64::from(bounds.height) {
+        (width, height) = fitted(width, height);
+    }
+    let (width, height) = (width.round() as i32, height.round() as i32);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let offset = |space: i32, place: u8| space.max(0) * i32::from(place) / 2;
+    Some(Rect {
+        x: bounds.x + offset(bounds.width - width, layer.place[0]),
+        y: bounds.y + offset(bounds.height - height, layer.place[1]),
+        width,
+        height,
+    })
+}
+
 fn union(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -439,6 +480,7 @@ struct Layout<'a, 'nodes, F> {
     page: Page,
     sheet: &'a Stylesheet,
     image_keys: &'a std::collections::HashMap<String, usize>,
+    css_images: &'a std::collections::HashMap<u64, assets::CssImage>,
     measure: F,
     y: i32,
     form: Option<usize>,
@@ -812,6 +854,17 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 self.page.commands.push(Paint::Fill(bounds, color));
                 (index, color)
             });
+        // The background image, or the masked background, goes in a slot
+        // above the fill once the box has its height.
+        let layer_slot = (!style.translucent
+            && (style.background_image.image != 0 || style.mask.image != 0))
+            .then(|| {
+                let index = self.page.commands.len();
+                self.page
+                    .commands
+                    .push(Paint::Fill(Rect::default(), Color(0, 0, 0)));
+                index
+            });
         let content = self.page.commands.len();
 
         let content_left = x + pad_left;
@@ -855,11 +908,46 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         if let Some((index, color)) = fill {
             self.page.commands[index] = Paint::Fill(bounds, color);
         }
+        if let Some(slot) = layer_slot {
+            self.layer(slot, fill.map(|(index, _)| index), bounds, style);
+        }
         if style.clip {
             self.clip(content, bounds, style.height.is_some());
         }
         self.borders(bounds, style);
         self.advance(bottom.unwrap_or(0));
+    }
+
+    /// Paints `background-image`, or the background color through
+    /// `mask-image`, into `slot`. A mask that did not load hides the
+    /// background rather than leave a solid square where an icon should be.
+    fn layer(&mut self, slot: usize, fill: Option<usize>, bounds: Rect, style: Style) {
+        let (layer, tint) = if style.mask.image != 0 {
+            if let Some(fill) = fill {
+                self.page.commands[fill] = Paint::Fill(Rect::default(), Color(0, 0, 0));
+            }
+            let Some(color) = style.background else {
+                return;
+            };
+            (style.mask, Some(color))
+        } else {
+            (style.background_image, None)
+        };
+        let Some(image) = self.css_images.get(&layer.image).copied() else {
+            return;
+        };
+        if image.bitmap >= self.page.images.len() || bounds.width <= 0 || bounds.height <= 0 {
+            return;
+        }
+        let Some(rect) = place_layer(bounds, image, layer) else {
+            return;
+        };
+        self.page.commands[slot] = Paint::Image {
+            bounds: rect,
+            bitmap: image.bitmap,
+            link: None,
+            tint,
+        };
     }
 
     fn borders(&mut self, bounds: Rect, style: Style) {
@@ -1612,6 +1700,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             },
             bitmap: index,
             link,
+            tint: None,
         });
         line.x = (line.x + width).min(line.right);
         line.height = line.height.max(height);
@@ -1942,6 +2031,71 @@ mod tests {
         assert_eq!((text.x, text.y), (1, 3));
         // 20 px content + 1 px padding on each side, then the 2 px right border.
         assert!(red.iter().any(|side| side.x == 22 && side.width == 2));
+    }
+
+    #[test]
+    fn masks_tint_icons_and_background_images_keep_their_size() {
+        let icon = "data:image/svg+xml;charset=utf8,%3Csvg%20viewBox%3D%220%200%2024%2024%22%3E%3C%2Fsvg%3E";
+        let html = format!(
+            "<style>.arrow{{display:block;width:30px;height:30px;background-color:#1e4c9a;\
+             -webkit-mask:url({icon}) no-repeat center}}\
+             .lost{{display:block;width:10px;height:10px;background:red;mask-image:url(missing.svg)}}\
+             .bg{{display:block;width:40px;height:20px;background:url('{icon}') right bottom/10px}}</style>\
+             <span class=arrow></span><span class=lost></span><span class=bg></span>"
+        );
+        let nodes = crate::parse(&html).unwrap();
+        let mut assets = Assets::default();
+        assets.images.push(Bitmap {
+            width: 48,
+            height: 48,
+            rgba: vec![0; 48 * 48 * 4],
+        });
+        assets.css_images.insert(
+            assets::css_image_key(icon),
+            assets::CssImage {
+                bitmap: 0,
+                width: 24,
+                height: 24,
+            },
+        );
+        let page = layout_with_assets(&nodes, assets, 300, |word, _, _| word.len() as i32 * 5);
+        let images: Vec<_> = page
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Paint::Image { bounds, tint, .. } => Some((*bounds, *tint)),
+                _ => None,
+            })
+            .collect();
+        // The mask centers the 24px icon in its 30px box, in the background color.
+        assert_eq!(
+            images[0].0,
+            Rect {
+                x: 3,
+                y: 3,
+                width: 24,
+                height: 24
+            }
+        );
+        assert_eq!(images[0].1, Some(Color(30, 76, 154)));
+        // The background image sits at the bottom right, at 10px.
+        assert_eq!(
+            images[1].0,
+            Rect {
+                x: 30,
+                y: 50,
+                width: 10,
+                height: 10
+            }
+        );
+        assert_eq!(images[1].1, None);
+        assert_eq!(images.len(), 2);
+        // No solid squares: the masked fills are gone, and the unloaded mask
+        // leaves nothing rather than a red block.
+        assert!(!page.commands.iter().any(|command| matches!(
+            command,
+            Paint::Fill(bounds, _) if bounds.width > 0
+        )));
     }
 
     #[test]

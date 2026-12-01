@@ -319,6 +319,8 @@ fn geometry_assets(assets: &Assets) -> Assets {
             })
             .collect(),
         image_keys: assets.image_keys.clone(),
+        css_images: assets.css_images.clone(),
+        css_tried: Default::default(),
         styles: assets.styles.clone(),
         hidden: assets.hidden.clone(),
         scripting: true,
@@ -391,6 +393,8 @@ pub fn run() -> Result<(), String> {
     loop {
         let mut page = None;
         if dirty {
+            // Scripts may have added styles with inline icons.
+            subresources::css_images(&mut assets.borrow_mut(), &nodes);
             for _ in 0..3 {
                 let rendered =
                     fonts
