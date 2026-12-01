@@ -109,6 +109,8 @@ impl Tab {
 pub(super) struct Workspaces {
     home: Url,
     scripting: bool,
+    /// Where JavaScript runs, per workspace.
+    javascript: [Arc<super::Sites>; 2],
     renderer: Arc<Renderer>,
     sessions: [Arc<Session>; 2],
     libraries: [Library; 2],
@@ -161,12 +163,21 @@ impl Workspaces {
             (Mode::Loopback, true) => "loopback-js",
             (Mode::Loopback, false) => "loopback",
         };
+        let libraries = DIRECTORY_NAMES.map(|workspace| Library::new(group, workspace));
+        let javascript = std::array::from_fn(|index| {
+            Arc::new(if scripting {
+                super::Sites::everywhere()
+            } else {
+                super::Sites::listed(libraries[index].javascript_hosts())
+            })
+        });
         Ok(Self {
             home,
             scripting,
+            javascript,
             renderer: Arc::new(renderer),
             sessions,
-            libraries: DIRECTORY_NAMES.map(|workspace| Library::new(group, workspace)),
+            libraries,
             limits,
             sequence: 0,
             panel: false,
@@ -178,10 +189,12 @@ impl Workspaces {
     }
 
     pub(super) fn browser(&self, url: Url, workspace: usize) -> Browser {
-        let mut browser =
-            Browser::remote(url, self.renderer.clone(), self.sessions[workspace].clone());
-        browser.remote.as_mut().expect("workspace tab").scripting = self.scripting;
-        browser
+        Browser::remote(
+            url,
+            self.renderer.clone(),
+            self.sessions[workspace].clone(),
+            self.javascript[workspace].clone(),
+        )
     }
 
     pub(super) fn record_visit(&mut self, tab: &mut Tab, url: Url) {
@@ -297,6 +310,24 @@ impl Workspaces {
                 } else {
                     existing
                 }
+            }
+            (Keycode::J, true) if !self.javascript[tabs[*active].workspace].is_everywhere() => {
+                let tab = &mut tabs[*active];
+                let remote = tab.browser.remote.as_ref().expect("workspace tab");
+                let host = remote.url.host_str().unwrap_or_default().to_owned();
+                match self.libraries[tab.workspace].toggle_javascript(&host) {
+                    Ok(enabled) => {
+                        self.javascript[tab.workspace].set(&host, enabled);
+                        tab.browser.message = Some(if enabled {
+                            format!("JavaScript ligado em {host}. Ctrl+J desliga.")
+                        } else {
+                            format!("JavaScript desligado em {host}.")
+                        });
+                        tab.browser.reload_at(width);
+                    }
+                    Err(error) => tab.browser.message = Some(error),
+                }
+                None
             }
             (Keycode::F2, false) => {
                 self.libraries[previous_workspace].close();
@@ -421,10 +452,21 @@ impl Workspaces {
             .filter(|tab| tab.workspace == workspace)
             .count();
         let total = tabs.iter().filter(|tab| tab.workspace == workspace).count();
+        let javascript = if self.scripting {
+            " · JS local"
+        } else if tabs[active]
+            .browser
+            .remote
+            .as_ref()
+            .is_some_and(|remote| self.javascript[workspace].enabled(&remote.url))
+        {
+            " · JS ligado (Ctrl+J)"
+        } else {
+            " · JS desligado (Ctrl+J)"
+        };
         format!(
-            "{WINDOW_TITLE} · {} · Aba {number}/{total} · Ctrl+L Endereço · F2 Recursos{}",
+            "{WINDOW_TITLE} · {} · Aba {number}/{total} · Ctrl+L Endereço · F2 Recursos{javascript}",
             NAMES[workspace],
-            if self.scripting { " · JS local" } else { "" }
         )
     }
 
@@ -557,6 +599,7 @@ mod tests {
         let workspaces = Workspaces {
             home: url.clone(),
             scripting: false,
+            javascript: std::array::from_fn(|_| Arc::default()),
             renderer,
             sessions: [make_session(), make_session()],
             libraries: std::array::from_fn(|_| Library::at(None)),
@@ -607,13 +650,11 @@ mod tests {
         tabs[1].activate(300);
         tabs[1].browser.scroll = 0; // The blank viewport was clamped while loading.
         sender
-            .send(Ok(Rendered {
-                blocked: None,
-                url: url.clone(),
-                html: Arc::new(super::super::RenderInput::new(html.clone())),
-                page: page(),
-                live: None,
-            }))
+            .send(Ok(Rendered::plain(
+                url.clone(),
+                Arc::new(super::super::RenderInput::new(html.clone())),
+                page(),
+            )))
             .unwrap();
         assert!(tabs[1].poll().0);
         assert!(!tabs[1].sleeping);

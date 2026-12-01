@@ -1,20 +1,254 @@
+//! QuickJS-NG sessions for one document, inside the sandboxed renderer.
+//!
+//! Scripts reach the page only through the natives below, which edit the
+//! Rust DOM (`document.rs`) and queue effects: network requests, navigations,
+//! cookies and storage writes. The browser process carries those out, with
+//! the shield and its own rules, and answers with new events.
+
 mod document;
 mod scripts;
 use document::Document;
 mod timers;
 
-use apollo_engine::{Node, layout::forms::valid_script_id};
-use rquickjs::{Context, Function, Persistent, Runtime};
+use apollo_engine::{Node, layout::Rect};
+use rquickjs::{
+    CatchResultExt, Context, Ctx, Function, IntoJs, Object, Persistent, Runtime, Value,
+    context::EvalOptions,
+};
+use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use timers::Timers;
 
-const DEADLINE: Duration = Duration::from_millis(100);
 const ADAPTER: &str = include_str!("javascript/dom.js");
+/// Time for one script while the page loads, and for all of them.
+const SCRIPT_DEADLINE: Duration = Duration::from_millis(1500);
+const LOAD_DEADLINE: Duration = Duration::from_secs(6);
+/// Time for one event: a click, timers, a response, scrolling.
+const EVENT_DEADLINE: Duration = Duration::from_millis(400);
+pub const HEAP_LIMIT: usize = 192 * 1024 * 1024;
+/// Synchronous layouts a script may cause per task by reading geometry.
+const LAYOUTS_PER_TASK: u32 = 24;
+const MAX_REQUESTS: u32 = 2048;
+const MAX_PENDING: usize = 128;
+const MAX_REQUEST_BODY: usize = 1024 * 1024;
+const MAX_ERRORS: usize = 64;
+const MAX_COOKIE_WRITES: usize = 256;
+const MAX_STORAGE_WRITES: usize = 4096;
+pub const USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0 Apollo/0.1";
+
+/// What the browser process tells a new session.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Config {
+    pub width: i32,
+    pub height: i32,
+    /// Cookies scripts set earlier on this site, as `name=value; ...`.
+    pub cookies: String,
+    /// `localStorage` of this origin.
+    pub storage: BTreeMap<String, String>,
+    /// Development aid: an expression evaluated after each task, its value
+    /// reported with the script errors. Set from `APOLLO_JS_PROBE`.
+    #[serde(default)]
+    pub probe: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestKind {
+    Fetch,
+    Script,
+    Image,
+    Css,
+}
+
+/// A request a script made, carried out by the browser process.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NetRequest {
+    #[serde(default)]
+    pub id: u32,
+    pub kind: RequestKind,
+    pub url: String,
+    /// The attribute value the page used, for images and stylesheets.
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default = "get")]
+    pub method: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+fn get() -> String {
+    "GET".into()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NetResponse {
+    pub id: u32,
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(with = "apollo_engine::layout::assets::base64_bytes")]
+    pub body: Vec<u8>,
+    pub error: Option<String>,
+    /// A cross-origin response the server allowed scripts to read.
+    pub cors: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageWrite {
+    Set(String, String),
+    Remove(String),
+    Clear,
+}
+
+/// What scripts asked of the browser process since the last task.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Effects {
+    pub requests: Vec<NetRequest>,
+    pub navigate: Option<String>,
+    /// `pushState`, `replaceState` and hash changes: the address shown.
+    pub url: Option<String>,
+    pub history: Option<i32>,
+    pub scroll: Option<i32>,
+    pub cookies: Vec<String>,
+    pub storage: Vec<StorageWrite>,
+    pub errors: Vec<String>,
+}
+
+impl Effects {
+    /// Bounds a reply from the renderer, which the browser does not trust.
+    pub fn valid(&self) -> bool {
+        let url = |value: &str| value.len() <= 8192;
+        self.requests.len() <= MAX_PENDING
+            && self.requests.iter().all(|request| {
+                url(&request.url)
+                    && request.key.as_deref().is_none_or(url)
+                    && request.headers.len() <= 64
+                    && request
+                        .body
+                        .as_ref()
+                        .is_none_or(|body| body.len() <= MAX_REQUEST_BODY)
+            })
+            && self.navigate.as_deref().is_none_or(url)
+            && self.url.as_deref().is_none_or(url)
+            && self.cookies.len() <= MAX_COOKIE_WRITES
+            && self.cookies.iter().all(|cookie| cookie.len() <= 4096)
+            && self.storage.len() <= MAX_STORAGE_WRITES
+            && self.errors.len() <= MAX_ERRORS + 1
+    }
+}
+
+/// Lays out the given tree and returns element boxes and the page height.
+pub type LayoutHook = Box<dyn FnMut(&[Node]) -> (Vec<(usize, Rect, bool)>, i32)>;
+
+struct Requests {
+    issued: u32,
+    pending: usize,
+}
+
+struct Shared {
+    document: RefCell<Document>,
+    timers: RefCell<Timers>,
+    effects: RefCell<Effects>,
+    requests: RefCell<Requests>,
+    layout: RefCell<Option<LayoutHook>>,
+    layouts_left: Cell<u32>,
+    page_height: Cell<i32>,
+    started: Instant,
+}
+
+impl Shared {
+    /// Lays out the current tree when a script reads geometry after a change.
+    fn refresh_geometry(&self) {
+        if !self.document.borrow().geometry_stale() || self.layouts_left.get() == 0 {
+            return;
+        }
+        let Ok(mut hook) = self.layout.try_borrow_mut() else {
+            return;
+        };
+        let Some(hook) = hook.as_mut() else { return };
+        self.layouts_left.set(self.layouts_left.get() - 1);
+        let nodes = self.document.borrow_mut().snapshot();
+        let (boxes, height) = hook(&nodes);
+        self.document.borrow_mut().set_geometry(&nodes, &boxes);
+        self.page_height.set(height);
+    }
+
+    fn effect(&self, kind: &str, value: String) {
+        let mut effects = self.effects.borrow_mut();
+        match kind {
+            "error" if effects.errors.len() < MAX_ERRORS => effects.errors.push(value),
+            "navigate" if value.len() <= 8192 => effects.navigate = Some(value),
+            "url" if value.len() <= 8192 => effects.url = Some(value),
+            "history" => {
+                effects.history = value.parse().ok().filter(|delta: &i32| delta.abs() <= 64)
+            }
+            "scroll" => {
+                effects.scroll = value
+                    .parse()
+                    .ok()
+                    .filter(|y: &i32| (0..=1 << 26).contains(y))
+            }
+            "cookie" if effects.cookies.len() < MAX_COOKIE_WRITES && value.len() <= 4096 => {
+                effects.cookies.push(value);
+            }
+            "storage" if effects.storage.len() < MAX_STORAGE_WRITES => {
+                let write = match serde_json::from_str::<Option<(String, Option<String>)>>(&value) {
+                    Ok(None) => StorageWrite::Clear,
+                    Ok(Some((key, Some(value)))) => StorageWrite::Set(key, value),
+                    Ok(Some((key, None))) => StorageWrite::Remove(key),
+                    Err(_) => return,
+                };
+                effects.storage.push(write);
+            }
+            _ => {}
+        }
+    }
+
+    fn request(&self, json: &str) -> u32 {
+        let Ok(mut request) = serde_json::from_str::<NetRequest>(json) else {
+            return 0;
+        };
+        let mut state = self.requests.borrow_mut();
+        let method = request.method.to_ascii_uppercase();
+        if state.issued >= MAX_REQUESTS
+            || state.pending >= MAX_PENDING
+            || request.url.len() > 8192
+            || !matches!(
+                method.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+            )
+            || (request.kind != RequestKind::Fetch && method != "GET")
+            || request.headers.len() > 64
+            || request
+                .headers
+                .iter()
+                .any(|(name, value)| name.len() > 256 || value.len() > 8192)
+            || request
+                .body
+                .as_ref()
+                .is_some_and(|body| body.len() > MAX_REQUEST_BODY)
+            || request.key.as_ref().is_some_and(|key| key.len() > 8192)
+        {
+            return 0;
+        }
+        state.issued += 1;
+        state.pending += 1;
+        request.id = state.issued;
+        request.method = method;
+        self.effects.borrow_mut().requests.push(request);
+        state.issued
+    }
+}
 
 // Persistent handles must be dropped before the context and runtime.
 pub struct DocumentScripts {
@@ -22,175 +256,562 @@ pub struct DocumentScripts {
     context: Context,
     runtime: Runtime,
     deadline: Arc<Mutex<Instant>>,
-    document: Rc<RefCell<Document>>,
-    timers: Rc<RefCell<Timers>>,
+    shared: Rc<Shared>,
+    probe: Option<String>,
+}
+
+/// URL parts as `URL` exposes them, or `None` when the input does not parse.
+fn url_parts(input: &str, base: Option<&str>) -> Option<Vec<String>> {
+    use reqwest::Url;
+    if input.len() > 8192 {
+        return None;
+    }
+    let url = match base {
+        Some(base) => Url::parse(base).ok()?.join(input).ok()?,
+        None => Url::parse(input).ok()?,
+    };
+    let port = url.port().map(|port| port.to_string()).unwrap_or_default();
+    let hostname = url.host_str().unwrap_or_default().to_owned();
+    let host = if port.is_empty() {
+        hostname.clone()
+    } else {
+        format!("{hostname}:{port}")
+    };
+    let origin = url.origin().ascii_serialization();
+    Some(vec![
+        url.to_string(),
+        format!("{}:", url.scheme()),
+        url.username().to_owned(),
+        url.password().unwrap_or_default().to_owned(),
+        host,
+        hostname,
+        port,
+        url.path().to_owned(),
+        url.query()
+            .filter(|query| !query.is_empty())
+            .map(|query| format!("?{query}"))
+            .unwrap_or_default(),
+        url.fragment()
+            .filter(|fragment| !fragment.is_empty())
+            .map(|fragment| format!("#{fragment}"))
+            .unwrap_or_default(),
+        if origin == "null" {
+            "null".into()
+        } else {
+            origin
+        },
+    ])
+}
+
+fn install_natives<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<Object<'js>> {
+    let native = Object::new(ctx.clone())?;
+    macro_rules! native {
+        ($name:literal, |$shared:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
+            let $shared = shared.clone();
+            native.set($name, Function::new(ctx.clone(), move |$($arg: $ty),*| $body)?)?;
+        }};
+    }
+    native!("kind", |s, handle: u32| s.document.borrow().kind(handle));
+    native!("name", |s, handle: u32| s.document.borrow().name(handle));
+    native!("parent", |s, handle: u32| s
+        .document
+        .borrow()
+        .parent(handle));
+    native!("children", |s, handle: u32| s
+        .document
+        .borrow()
+        .children(handle));
+    native!("attr", |s, handle: u32, name: String| s
+        .document
+        .borrow()
+        .attribute(handle, &name));
+    native!("attrs", |s, handle: u32| s
+        .document
+        .borrow()
+        .attributes(handle));
+    native!("setAttr", |s, handle: u32, name: String, value: String| s
+        .document
+        .borrow_mut()
+        .set_attribute(handle, &name, value));
+    native!("removeAttr", |s, handle: u32, name: String| s
+        .document
+        .borrow_mut()
+        .remove_attribute(handle, &name));
+    native!("data", |s, handle: u32| s.document.borrow().data(handle));
+    native!("setData", |s, handle: u32, value: String| s
+        .document
+        .borrow_mut()
+        .set_data(handle, value));
+    native!("text", |s, handle: u32| s
+        .document
+        .borrow()
+        .text_content(handle));
+    native!("setText", |s, handle: u32, value: String| s
+        .document
+        .borrow_mut()
+        .set_text_content(handle, value));
+    native!("create", |s, name: String| s
+        .document
+        .borrow_mut()
+        .create_element(&name));
+    native!("createText", |s, value: String| s
+        .document
+        .borrow_mut()
+        .create_text(value));
+    native!("insert", |s,
+                       parent: u32,
+                       child: u32,
+                       before: Option<u32>| s
+        .document
+        .borrow_mut()
+        .insert(parent, child, before));
+    native!("remove", |s, child: u32| s
+        .document
+        .borrow_mut()
+        .remove(child));
+    native!("clone", |s, handle: u32, deep: bool| s
+        .document
+        .borrow_mut()
+        .clone_node(handle, deep));
+    native!("html", |s, handle: u32| s
+        .document
+        .borrow()
+        .inner_html(handle));
+    native!("outer", |s, handle: u32| s
+        .document
+        .borrow()
+        .outer_html(handle));
+    native!("setHtml", |s, handle: u32, html: String| s
+        .document
+        .borrow_mut()
+        .set_inner_html(handle, &html));
+    native!("fragment", |s, html: String| s
+        .document
+        .borrow_mut()
+        .parse_fragment(&html));
+    native!("byId", |s, id: String| s.document.borrow().by_id(&id));
+    native!("select", |s, scope: u32, selector: String, first: bool| s
+        .document
+        .borrow()
+        .select(scope, &selector, first));
+    native!("matches", |s, handle: u32, selector: String| s
+        .document
+        .borrow()
+        .matches(handle, &selector));
+    native!("connected", |s, handle: u32| s
+        .document
+        .borrow()
+        .connected(handle));
+    native!("imageKey", |s, handle: u32| s
+        .document
+        .borrow()
+        .image_key(handle));
+    native!("rect", |s, handle: u32| {
+        s.refresh_geometry();
+        s.document
+            .borrow()
+            .rect(handle)
+            .map(|rect| vec![rect.x, rect.y, rect.width, rect.height])
+    });
+    native!("hit", |s, x: i32, y: i32| {
+        s.refresh_geometry();
+        s.document.borrow().hit(x, y)
+    });
+    native!("pageHeight", |s| {
+        s.refresh_geometry();
+        s.page_height.get()
+    });
+    native!("url", |s, input: String, base: Option<String>| {
+        let _ = &s;
+        url_parts(&input, base.as_deref())
+    });
+    native!("now", |s| s.started.elapsed().as_secs_f64() * 1000.0);
+    native!("effect", |s, kind: String, value: String| s
+        .effect(&kind, value));
+    native!("request", |s, json: String| s.request(&json));
+    native!("schedule", |s, delay: u32| s
+        .timers
+        .borrow_mut()
+        .schedule(delay, Instant::now()));
+    native!("cancel", |s, id: u32| s.timers.borrow_mut().cancel(id));
+    Ok(native)
 }
 
 impl DocumentScripts {
+    /// Starts a session: runs the page's scripts and fires the load events.
+    /// Script errors are reported in the effects and do not stop the page;
+    /// only an exhausted heap does.
     pub fn start(
-        nodes: &mut [Node],
+        nodes: &mut Vec<Node>,
         base: Option<&str>,
         fetched: &[crate::subresources::Fetched],
+        config: &Config,
+        layout: Option<LayoutHook>,
     ) -> Result<Self, String> {
         let scripts = scripts::Scripts::collect(nodes, base, fetched)?;
-        let document = Rc::new(RefCell::new(Document::new(nodes)));
-        let timers = Rc::new(RefCell::new(Timers::default()));
+        let shared = Rc::new(Shared {
+            document: RefCell::new(Document::new(nodes)),
+            timers: RefCell::new(Timers::default()),
+            effects: RefCell::new(Effects::default()),
+            requests: RefCell::new(Requests {
+                issued: 0,
+                pending: 0,
+            }),
+            layout: RefCell::new(layout),
+            layouts_left: Cell::new(LAYOUTS_PER_TASK),
+            page_height: Cell::new(0),
+            started: Instant::now(),
+        });
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
-        runtime.set_memory_limit(32 * 1024 * 1024);
-        runtime.set_max_stack_size(512 * 1024);
+        runtime.set_memory_limit(HEAP_LIMIT);
+        runtime.set_max_stack_size(1024 * 1024);
+        runtime.set_gc_threshold(16 * 1024 * 1024);
         scripts.install(&runtime, None);
         let context = Context::full(&runtime).map_err(|error| error.to_string())?;
-        let deadline = Arc::new(Mutex::new(Instant::now() + DEADLINE));
+        let tracker = Rc::downgrade(&shared);
+        runtime.set_host_promise_rejection_tracker(Some(Box::new(
+            move |_, _, reason: Value<'_>, handled| {
+                if handled {
+                    return;
+                }
+                let message = reason
+                    .as_object()
+                    .and_then(|object| object.get::<_, String>("message").ok())
+                    .or_else(|| reason.as_string().and_then(|text| text.to_string().ok()))
+                    .unwrap_or_else(|| "rejeição sem tratamento".into());
+                if let Some(shared) = tracker.upgrade() {
+                    shared.effect("error", format!("Promise rejeitada: {message}"));
+                }
+            },
+        )));
+        let deadline = Arc::new(Mutex::new(Instant::now() + SCRIPT_DEADLINE));
         let interrupt = deadline.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
             interrupt
                 .lock()
                 .is_ok_and(|deadline| Instant::now() >= *deadline)
         })));
+        let url = base.unwrap_or("http://127.0.0.1/").to_owned();
+        let images: Vec<&str> = fetched
+            .iter()
+            .filter(|item| item.resource.kind == apollo_engine::layout::assets::ResourceKind::Image)
+            .map(|item| item.resource.href.as_str())
+            .collect();
+        let styles: Vec<&str> = fetched
+            .iter()
+            .filter(|item| item.resource.kind == apollo_engine::layout::assets::ResourceKind::Css)
+            .map(|item| item.resource.href.as_str())
+            .collect();
+        let adapter_config = serde_json::json!({
+            "url": url,
+            "width": config.width,
+            "height": config.height,
+            "cookies": config.cookies,
+            "storage": config.storage,
+            "userAgent": USER_AGENT,
+            "images": images,
+            "styles": styles,
+        })
+        .to_string();
         let dispatch = context
-            .with(|ctx| -> rquickjs::Result<_> {
-                let read = document.clone();
-                let write = document.clone();
-                let lookup = document.clone();
-                let select = document.clone();
-                let schedule = timers.clone();
-                let cancel = timers.clone();
-                let adapter: Function = ctx.eval(ADAPTER)?;
-                let dispatch: Function = adapter.call((
-                    Function::new(ctx.clone(), move |handle: u32, property: String| {
-                        read.borrow().read(handle, &property)
-                    })?,
-                    Function::new(
-                        ctx.clone(),
-                        move |handle: u32, property: String, value: String| {
-                            write.borrow_mut().write(handle, &property, value);
-                        },
-                    )?,
-                    Function::new(ctx.clone(), move |id: String| lookup.borrow().id(&id))?,
-                    Function::new(ctx.clone(), move |selector: String| {
-                        select.borrow().select(&selector)
-                    })?,
-                    Function::new(ctx.clone(), move |delay: u32| {
-                        schedule.borrow_mut().schedule(delay, Instant::now())
-                    })?,
-                    Function::new(ctx.clone(), move |id: u32| cancel.borrow_mut().cancel(id))?,
-                ))?;
-                Ok(Persistent::save(&ctx, dispatch))
+            .with(|ctx| {
+                (|| -> rquickjs::Result<_> {
+                    let native = install_natives(&ctx, &shared)?;
+                    let config: Value = ctx.json_parse(adapter_config)?;
+                    let adapter: Function = ctx.eval(ADAPTER)?;
+                    let dispatch: Function = adapter.call((native, config))?;
+                    Ok(Persistent::save(&ctx, dispatch))
+                })()
+                .catch(&ctx)
+                .map_err(|error| error.to_string())
             })
-            .map_err(|_| "Script inline interrompido ou inválido.".to_owned())?;
+            .map_err(|error| format!("Adaptador JavaScript inválido: {error}"))?;
         let session = Self {
             dispatch,
             context,
             runtime,
             deadline,
-            document,
-            timers,
+            shared,
+            probe: config.probe.clone(),
         };
+        let load_end = Instant::now() + LOAD_DEADLINE;
+        session.call("start", -1, 0, 0)?;
+        let order = session.shared.document.borrow().order().to_vec();
         for script in &scripts.classic {
-            session.check_deadline()?;
-            session
-                .context
-                .with(|ctx| ctx.eval::<(), _>(script.as_bytes()))
-                .map_err(|_| "Script inline interrompido ou inválido.".to_owned())?;
-            session.drain_jobs()?;
+            if Instant::now() >= load_end {
+                session.report(
+                    "Carregamento de scripts excedeu o prazo; scripts restantes ignorados.",
+                );
+                break;
+            }
+            session.set_deadline(SCRIPT_DEADLINE);
+            let handle = order
+                .get(script.element)
+                .map_or(-1, |&handle| handle as i64);
+            session.call("current", handle, 0, 0)?;
+            let result = session.context.with(|ctx| {
+                let mut options = EvalOptions::default();
+                options.strict = false;
+                options.filename = Some(script.name.clone());
+                ctx.eval_with_options::<(), _>(script.source.as_bytes(), options)
+                    .catch(&ctx)
+                    .map_err(|error| error.to_string())
+            });
+            if let Err(error) = result {
+                session.report(&format!("{}: {error}", script.name));
+            }
+            session.drain_jobs();
+            session.check_heap()?;
         }
         for module in &scripts.modules {
-            use rquickjs::{Module, Value};
-            session.check_deadline()?;
-            session
-                .context
-                .with(|ctx| {
-                    let promise = match module {
-                        scripts::ModuleRoot::Inline(name, source) => {
-                            Module::evaluate(ctx, name.as_str(), source.as_str())?
-                        }
-                        scripts::ModuleRoot::External(name) => Module::import(&ctx, name.as_str())?,
-                    };
-                    promise.finish::<Value<'_>>().map(|_| ())
-                })
-                .map_err(|_| {
-                    "Módulo JavaScript interrompido, inválido ou fora dos recursos autorizados."
-                        .to_owned()
-                })?;
-            session.drain_jobs()?;
+            use rquickjs::Module;
+            session.set_deadline(SCRIPT_DEADLINE);
+            let result = session.context.with(|ctx| {
+                let promise = match module {
+                    scripts::ModuleRoot::Inline(name, source) => {
+                        Module::evaluate(ctx.clone(), name.as_str(), source.as_str())
+                    }
+                    scripts::ModuleRoot::External(name) => Module::import(&ctx, name.as_str()),
+                };
+                promise
+                    .and_then(|promise| promise.finish::<Value<'_>>().map(|_| ()))
+                    .catch(&ctx)
+                    .map_err(|error| error.to_string())
+            });
+            if let Err(error) = result {
+                session.report(&format!("Módulo JavaScript: {error}"));
+            }
+            session.drain_jobs();
+            session.check_heap()?;
         }
-        session.dispatch_event("DOMContentLoaded", "")?;
-        session.drain_jobs()?;
-        session.commit(nodes);
+        session.set_deadline(EVENT_DEADLINE);
+        session.call("current", -1, 0, 0)?;
+        session.call("ready", 0, 0, 0)?;
+        session.drain_jobs();
+        session.check_heap()?;
+        session.run_probe();
+        session.shared.document.borrow_mut().commit(nodes);
         Ok(session)
     }
 
-    pub fn click(&self, nodes: &mut [Node], id: &str) -> Result<(), String> {
-        let document = self.document.borrow();
-        let handle = document.id(id);
-        if !valid_script_id(id) || !handle.is_some_and(|handle| document.button(handle)) {
-            return Err("Botão JavaScript indisponível.".into());
+    fn set_deadline(&self, duration: Duration) {
+        if let Ok(mut deadline) = self.deadline.lock() {
+            *deadline = Instant::now() + duration;
         }
-        drop(document);
-        self.run_event(nodes, "click", id)
+        self.shared.layouts_left.set(LAYOUTS_PER_TASK);
+    }
+
+    fn report(&self, message: &str) {
+        self.shared
+            .effect("error", message.chars().take(2000).collect());
+    }
+
+    /// Calls the adapter's dispatcher. Exceptions inside listeners are
+    /// reported by the adapter itself; one escaping here is reported too.
+    fn call(
+        &self,
+        kind: &str,
+        argument: impl for<'js> IntoJs<'js>,
+        x: i32,
+        y: i32,
+    ) -> Result<String, String> {
+        let result = self.context.with(|ctx| {
+            let dispatch = self
+                .dispatch
+                .clone()
+                .restore(&ctx)
+                .map_err(|error| error.to_string())?;
+            dispatch
+                .call::<_, String>((kind, argument, x, y))
+                .catch(&ctx)
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.report(&format!("Evento {kind}: {error}"));
+                self.check_heap()?;
+                Ok(String::new())
+            }
+        }
+    }
+
+    /// Runs promise jobs. A failing job is an unhandled rejection: reported,
+    /// and the queue goes on.
+    fn drain_jobs(&self) {
+        for _ in 0..100_000 {
+            let done = self.context.with(|ctx| match ctx.drain_jobs() {
+                Ok(()) => true,
+                Err(error) => {
+                    let message = error
+                        .into_value(&ctx)
+                        .ok()
+                        .and_then(|value| value.into_object())
+                        .and_then(|object| object.get::<_, String>("message").ok())
+                        .unwrap_or_else(|| "rejeição sem tratamento".into());
+                    self.report(&format!("Promise: {message}"));
+                    false
+                }
+            });
+            if done {
+                return;
+            }
+        }
+    }
+
+    fn run_probe(&self) {
+        let Some(probe) = &self.probe else { return };
+        let result = self.context.with(|ctx| {
+            ctx.eval::<String, _>(format!("String({probe})"))
+                .catch(&ctx)
+                .map_err(|error| error.to_string())
+        });
+        let text = result.unwrap_or_else(|error| error);
+        self.report(&format!("sonda: {text}"));
+    }
+
+    fn check_heap(&self) -> Result<(), String> {
+        if self.heap_bytes() as usize > HEAP_LIMIT / 10 * 9 {
+            Err("JavaScript esgotou a memória da página.".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Runs one task and commits the DOM. Returns whether layout must run.
+    fn task(
+        &self,
+        nodes: &mut Vec<Node>,
+        run: impl FnOnce(&Self) -> Result<String, String>,
+    ) -> Result<(bool, String), String> {
+        self.set_deadline(EVENT_DEADLINE);
+        let result = run(self)?;
+        self.drain_jobs();
+        self.check_heap()?;
+        self.run_probe();
+        let changed = self.shared.document.borrow_mut().commit(nodes);
+        Ok((changed, result))
+    }
+
+    /// A click at page coordinates. Returns the link to follow, if the click
+    /// reached one and no listener prevented it.
+    pub fn click(
+        &self,
+        nodes: &mut Vec<Node>,
+        x: i32,
+        y: i32,
+    ) -> Result<(bool, Option<String>), String> {
+        let target = self.shared.document.borrow().hit(x, y);
+        let Some(target) = target else {
+            return Ok((false, None));
+        };
+        let (changed, href) = self.task(nodes, |session| session.call("click", target, x, y))?;
+        Ok((changed, (!href.is_empty()).then_some(href)))
+    }
+
+    /// Clicks an element by id, as the script buttons of local pages do.
+    pub fn click_id(&self, nodes: &mut Vec<Node>, id: &str) -> Result<bool, String> {
+        let target = self.shared.document.borrow().by_id(id);
+        let Some(target) = target else {
+            return Err("Botão JavaScript indisponível.".into());
+        };
+        Ok(self
+            .task(nodes, |session| session.call("click", target, 0, 0))?
+            .0)
     }
 
     pub fn timer_delay_ms(&self) -> Option<u32> {
-        self.timers.borrow().delay_ms(Instant::now())
+        self.shared.timers.borrow().delay_ms(Instant::now())
     }
 
-    pub fn run_timer(&self, nodes: &mut [Node]) -> Result<(), String> {
-        self.run_due_timer(nodes, Instant::now())
+    pub fn run_timers(&self, nodes: &mut Vec<Node>) -> Result<bool, String> {
+        self.run_due_timers(nodes, Instant::now())
     }
 
-    fn run_due_timer(&self, nodes: &mut [Node], now: Instant) -> Result<(), String> {
-        let due = self.timers.borrow_mut().take_due(now);
-        if let Some(id) = due {
-            self.run_event(nodes, "timer", &id.to_string())?;
-        }
-        Ok(())
-    }
-
-    fn run_event(&self, nodes: &mut [Node], kind: &str, argument: &str) -> Result<(), String> {
-        *self.deadline.lock().map_err(|error| error.to_string())? = Instant::now() + DEADLINE;
-        self.dispatch_event(kind, argument)?;
-        self.drain_jobs()?;
-        self.commit(nodes);
-        Ok(())
-    }
-
-    fn dispatch_event(&self, kind: &str, id: &str) -> Result<(), String> {
-        self.check_deadline()?;
-        self.context
-            .with(|ctx| {
-                let dispatch = self.dispatch.clone().restore(&ctx)?;
-                dispatch.call::<_, ()>((kind, id))
-            })
-            .map_err(|_| "Evento JavaScript interrompido ou inválido.".to_owned())
-    }
-
-    fn drain_jobs(&self) -> Result<(), String> {
-        self.check_deadline()?;
-        self.context.with(|ctx| {
-            ctx.drain_jobs()
-                .map_err(|_| "Microtarefa JavaScript interrompida ou inválida.".to_owned())
-        })?;
-        self.check_deadline()
-    }
-
-    fn check_deadline(&self) -> Result<(), String> {
-        if self
-            .deadline
-            .lock()
-            .is_ok_and(|deadline| Instant::now() < *deadline)
+    fn run_due_timers(&self, nodes: &mut Vec<Node>, now: Instant) -> Result<bool, String> {
+        let mut due = Vec::new();
+        while due.len() < 64
+            && let Some(id) = self.shared.timers.borrow_mut().take_due(now)
         {
-            Ok(())
-        } else {
-            Err("JavaScript excedeu o prazo.".into())
+            due.push(id);
         }
+        if due.is_empty() {
+            return Ok(false);
+        }
+        let json = serde_json::to_string(&due).unwrap_or_default();
+        Ok(self
+            .task(nodes, |session| session.call("timer", json, 0, 0))?
+            .0)
+    }
+
+    pub fn scroll(&self, nodes: &mut Vec<Node>, y: i32) -> Result<bool, String> {
+        self.shared.document.borrow_mut().set_scroll(y);
+        Ok(self
+            .task(nodes, |session| session.call("scroll", y, 0, 0))?
+            .0)
+    }
+
+    pub fn resize(&self, nodes: &mut Vec<Node>, width: i32, height: i32) -> Result<bool, String> {
+        Ok(self
+            .task(nodes, |session| session.call("resize", width, height, 0))?
+            .0)
+    }
+
+    /// Delivers responses. Image and stylesheet bodies stay in the renderer;
+    /// scripts receive the others as text.
+    pub fn respond(
+        &self,
+        nodes: &mut Vec<Node>,
+        responses: &[NetResponse],
+    ) -> Result<bool, String> {
+        if responses.is_empty() {
+            return Ok(false);
+        }
+        {
+            let mut requests = self.shared.requests.borrow_mut();
+            requests.pending = requests.pending.saturating_sub(responses.len());
+        }
+        let payload: Vec<_> = responses
+            .iter()
+            .map(|response| {
+                serde_json::json!({
+                    "id": response.id,
+                    "status": response.status,
+                    "statusText": response.status_text,
+                    "url": response.url,
+                    "headers": response.headers,
+                    "body": response.error.is_none().then(|| String::from_utf8_lossy(&response.body)),
+                    "error": response.error,
+                    "cors": response.cors,
+                })
+            })
+            .collect();
+        let json = serde_json::to_string(&payload).unwrap_or_default();
+        Ok(self
+            .task(nodes, |session| session.call("response", json, 0, 0))?
+            .0)
+    }
+
+    /// Runs intersection and resize observers against the latest geometry.
+    pub fn observe(&self, nodes: &mut Vec<Node>) -> Result<bool, String> {
+        Ok(self
+            .task(nodes, |session| session.call("observe", 0, 0, 0))?
+            .0)
+    }
+
+    /// Stores the boxes of a finished layout of `nodes`, the committed tree.
+    pub fn set_geometry(&self, nodes: &[Node], boxes: &[(usize, Rect, bool)], height: i32) {
+        self.shared.document.borrow_mut().set_geometry(nodes, boxes);
+        self.shared.page_height.set(height);
+    }
+
+    /// Takes what scripts asked for since the last call.
+    pub fn take_effects(&self) -> Effects {
+        std::mem::take(&mut *self.shared.effects.borrow_mut())
     }
 
     pub fn heap_bytes(&self) -> u64 {
         self.runtime.memory_usage().memory_used_size.max(0) as u64
-    }
-
-    fn commit(&self, nodes: &mut [Node]) {
-        self.document.borrow_mut().commit(nodes);
     }
 }
 
@@ -202,259 +823,4 @@ pub(crate) fn missing_modules(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use apollo_engine::{parse, render_text};
-
-    #[test]
-    fn selectors_match_idless_elements_and_keep_detached_identity() {
-        let mut nodes = parse(r##"
-            <div id=menu><span class=message>inicial</span><span class=message>segunda</span></div>
-            <p id=result>original</p>
-            <script>
-              const one = document.querySelector("#menu > .message:first-child");
-              const all = document.querySelectorAll("#menu > span, .message");
-              if (all.length !== 2 || all[0] !== one || all[1].textContent !== "segunda") throw Error("ordem");
-              if (document.querySelector(".perdida") !== null || document.querySelectorAll(".perdida").length !== 0) throw Error("vazio");
-              try { document.querySelector("div,"); throw Error("inválido aceito"); }
-              catch (error) { if (!(error instanceof SyntaxError)) throw error; }
-              one.className = "matched";
-              if (document.querySelector(".matched") !== one) throw Error("mutação");
-              document.getElementById("menu").textContent = "removido";
-              if (one.isConnected || document.querySelectorAll("#menu > span").length !== 0) throw Error("referência reciclada");
-              one.textContent = "ignorado";
-              document.getElementById("result").textContent = "ok";
-            </script>
-        "##).unwrap();
-        DocumentScripts::start(&mut nodes, None, &[]).unwrap();
-        assert_eq!(render_text(&nodes), "removido\nok");
-    }
-
-    #[test]
-    fn loads_classic_script_and_module_graph_from_approved_sources() {
-        use crate::subresources::{Fetched, RenderInput};
-        use apollo_engine::layout::assets::{Resource, ResourceKind};
-        let asset = |href: &str, body: &str| Fetched {
-            resource: Resource {
-                kind: ResourceKind::Script,
-                href: href.into(),
-            },
-            body: body.as_bytes().to_vec(),
-        };
-        let mut input = RenderInput::new(
-            r#"
-            <p class=status>original</p>
-            <script src="./classic.js"></script>
-            <script type=module src="./lib/root.js"></script>
-        "#
-            .into(),
-        );
-        input.script_base = Some("http://127.0.0.1:7878/site/page.html".into());
-        input.fetched = vec![
-            asset(
-                "./classic.js",
-                "document.querySelector('.status').textContent = 'clássico';",
-            ),
-            asset(
-                "./lib/root.js",
-                "import { label } from './child.js'; document.querySelector('.status').textContent += ':' + label;",
-            ),
-        ];
-        assert_eq!(
-            missing_modules(&input).unwrap(),
-            ["http://127.0.0.1:7878/site/lib/child.js"]
-        );
-        input.fetched.push(asset(
-            "./lib/child.js",
-            "export { label } from '../word.js';",
-        ));
-        assert_eq!(
-            missing_modules(&input).unwrap(),
-            ["http://127.0.0.1:7878/site/word.js"]
-        );
-        input
-            .fetched
-            .push(asset("./word.js", "export const label = 'módulo';"));
-        assert!(missing_modules(&input).unwrap().is_empty());
-        let mut nodes = parse(&input.html).unwrap();
-        DocumentScripts::start(&mut nodes, input.script_base.as_deref(), &input.fetched).unwrap();
-        assert_eq!(render_text(&nodes), "clássico:módulo");
-    }
-
-    #[test]
-    fn module_planner_rejects_cross_origin_imports() {
-        let mut input = crate::subresources::RenderInput::new(
-            r#"<script type=module>import "http://127.0.0.1:8888/blocked.js";</script>"#.into(),
-        );
-        input.script_base = Some("http://127.0.0.1:7878/index.html".into());
-        assert!(missing_modules(&input).unwrap().is_empty());
-        let mut nodes = parse(&input.html).unwrap();
-        assert!(DocumentScripts::start(&mut nodes, input.script_base.as_deref(), &[]).is_err());
-    }
-
-    #[test]
-    fn timeout_runs_once_with_arguments_and_drains_its_microtasks() {
-        let mut nodes = parse(
-            r#"
-            <p id=result>aguardando</p>
-            <script>
-              const target = document.getElementById("result");
-              const canceled = setTimeout(() => { target.textContent = "incorreto"; }, 50);
-              clearTimeout(canceled);
-              setTimeout((increment) => Promise.resolve().then(() => {
-                target.textContent += increment;
-              }), 1000, "-pronto");
-            </script>
-        "#,
-        )
-        .unwrap();
-        let session = DocumentScripts::start(&mut nodes, None, &[]).unwrap();
-        assert_eq!(render_text(&nodes), "aguardando");
-        assert!(session.timer_delay_ms().is_some());
-        let future = Instant::now() + Duration::from_secs(2);
-        session.run_due_timer(&mut nodes, future).unwrap();
-        assert_eq!(render_text(&nodes), "aguardando-pronto");
-        session.run_due_timer(&mut nodes, future).unwrap();
-        assert!(session.timer_delay_ms().is_none());
-        assert_eq!(render_text(&nodes), "aguardando-pronto");
-    }
-
-    #[test]
-    fn broken_timer_preserves_the_previous_dom() {
-        let mut nodes = parse(
-            r#"
-            <p id=result>preservado</p>
-            <script>
-              setTimeout(() => {
-                document.getElementById("result").textContent = "parcial";
-                throw Error("falha");
-              }, 10);
-            </script>
-        "#,
-        )
-        .unwrap();
-        let session = DocumentScripts::start(&mut nodes, None, &[]).unwrap();
-        assert!(
-            session
-                .run_due_timer(&mut nodes, Instant::now() + Duration::from_secs(1))
-                .is_err()
-        );
-        assert_eq!(render_text(&nodes), "preservado");
-    }
-
-    #[test]
-    fn inline_script_microtasks_run_before_the_next_script_and_ready_event() {
-        let mut nodes = parse(r#"
-            <p id=result>original</p>
-            <script>
-              const target = document.getElementById("result");
-              Promise.resolve().then(() => { target.textContent = "primeira"; });
-            </script>
-            <script>
-              if (target.textContent !== "primeira" || document.readyState !== "loading") throw Error("ordem");
-              document.addEventListener("DOMContentLoaded", () => {
-                if (document.readyState !== "interactive") throw Error("estado");
-                target.textContent += "-pronta";
-              });
-            </script>
-        "#).unwrap();
-        DocumentScripts::start(&mut nodes, None, &[]).unwrap();
-        assert_eq!(render_text(&nodes), "primeira-pronta");
-    }
-
-    #[test]
-    fn ready_events_and_promise_callbacks_commit_css_changes_before_paint() {
-        use apollo_engine::layout::{Color, Paint, layout};
-
-        let mut nodes = parse(include_str!("../../fixtures/javascript-local.html")).unwrap();
-        let session = DocumentScripts::start(&mut nodes, None, &[]).unwrap();
-        let paint = |nodes: &[Node], label: &str, color: Color| {
-            layout(nodes, 500, |word, _| word.len() as i32 * 5).commands.iter().any(|command| {
-                matches!(command, Paint::Text { value, color: actual, .. } if value == label && *actual == color)
-            })
-        };
-        assert!(paint(&nodes, "Cliques-0", Color(25, 63, 100)));
-        session.click(&mut nodes, "counter").unwrap();
-        assert!(paint(&nodes, "Cliques-1", Color(20, 100, 54)));
-    }
-
-    #[test]
-    fn microtask_deadline_keeps_pending_changes_out_of_the_dom() {
-        let mut nodes = parse(
-            r#"
-            <p id=result>preservado</p>
-            <script>
-              document.getElementById("result").textContent = "parcial";
-              const again = () => Promise.resolve().then(again);
-              Promise.resolve().then(again);
-            </script>
-        "#,
-        )
-        .unwrap();
-        assert!(DocumentScripts::start(&mut nodes, None, &[]).is_err());
-        assert_eq!(render_text(&nodes), "preservado");
-    }
-
-    #[test]
-    fn inline_scripts_mutate_rust_nodes_and_order_click_listeners() {
-        let mut nodes = parse(include_str!("../../fixtures/javascript-local.html")).unwrap();
-        let session = DocumentScripts::start(&mut nodes, None, &[]).unwrap();
-        for _ in 0..30 {
-            session.click(&mut nodes, "counter").unwrap();
-        }
-        assert!(render_text(&nodes).contains("Cliques-30"));
-    }
-
-    #[test]
-    fn page_has_no_native_io_and_scripts_with_src_or_module_are_ignored() {
-        let mut nodes = parse(
-            r#"
-            <p id="result">original</p>
-            <script src="/external.js">throw Error("external fallback");</script>
-            <script type="module">throw Error("module");</script>
-            <script>
-              let names = ["fetch", "XMLHttpRequest", "require", "process", "Deno", "std", "os"];
-              if (names.some(name => globalThis[name] !== undefined)) throw Error("native API");
-              if (document.getElementById("missing") !== null) throw Error("unexpected element");
-              document.getElementById("result").textContent = "<p>literal</p>";
-            </script>
-        "#,
-        )
-        .unwrap();
-        DocumentScripts::start(&mut nodes, None, &[]).unwrap();
-        assert_eq!(render_text(&nodes), "<p>literal</p>");
-    }
-
-    #[test]
-    fn interrupt_and_heap_limits_keep_the_original_document() {
-        for source in ["while (true) {}", "new ArrayBuffer(40 * 1024 * 1024)"] {
-            let mut nodes = parse(&format!(
-                "<p id=result>preservado</p><script>document.getElementById('result').textContent='parcial'; {source}</script>"
-            )).unwrap();
-            assert!(DocumentScripts::start(&mut nodes, None, &[]).is_err());
-            assert_eq!(render_text(&nodes), "preservado");
-        }
-    }
-
-    #[test]
-    fn a_failed_click_leaves_previous_dom_unmodified() {
-        let mut nodes = parse(
-            r#"
-            <p id=result>preservado</p>
-            <button id=run type=button>Rodar</button>
-            <script>
-              document.getElementById("run").onclick = () => {
-                document.getElementById("result").textContent = "parcial";
-                throw Error("stop");
-              };
-            </script>
-        "#,
-        )
-        .unwrap();
-        let session = DocumentScripts::start(&mut nodes, None, &[]).unwrap();
-        assert!(session.click(&mut nodes, "run").is_err());
-        let text = render_text(&nodes);
-        assert!(text.contains("preservado"));
-        assert!(!text.contains("parcial"));
-    }
-}
+mod tests;

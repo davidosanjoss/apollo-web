@@ -45,6 +45,11 @@ pub struct Blocked {
 }
 
 impl Blocked {
+    pub fn merge(&mut self, other: Blocked) {
+        self.ads += other.ads;
+        self.trackers += other.trackers;
+    }
+
     pub fn add(&mut self, category: Category) {
         match category {
             Category::Ads => self.ads += 1,
@@ -132,8 +137,13 @@ impl Shield {
     }
 
     pub fn check(&self, url: &Url, source: &Url, kind: ResourceKind) -> Option<Category> {
-        let request =
-            Request::new(url.as_str(), source.as_str(), request_type(kind), "GET").ok()?;
+        self.check_type(url, source, request_type(kind))
+    }
+
+    /// Checks a request by its type in the lists' terms, such as
+    /// `xmlhttprequest` for `fetch` from scripts.
+    pub fn check_type(&self, url: &Url, source: &Url, request_type: &str) -> Option<Category> {
+        let request = Request::new(url.as_str(), source.as_str(), request_type, "GET").ok()?;
         let engines = self.engines.read().ok()?;
         [Category::Ads, Category::Trackers]
             .into_iter()

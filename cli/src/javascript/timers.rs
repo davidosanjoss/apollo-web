@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PENDING: usize = 32;
+const MAX_PENDING: usize = 512;
 const MIN_DELAY_MS: u32 = 10;
 
 #[derive(Default)]

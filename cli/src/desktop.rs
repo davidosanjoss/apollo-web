@@ -6,7 +6,7 @@ mod workspaces;
 use crate::{
     network,
     subresources::{self, RenderInput},
-    worker::{LiveRenderer, Renderer, Update},
+    worker::{Frame, LiveRenderer, Renderer, Update},
 };
 use address::{AddressBar, Navigation};
 use apollo_engine::{
@@ -44,10 +44,10 @@ pub fn run(path: &Path) -> Result<(), String> {
 pub fn run_url(address: &str, mode: network::Mode, scripting: bool) -> Result<(), String> {
     let url = mode.parse(address)?;
     let renderer = Renderer::new(&FontPaths::system()?)?;
-    if scripting && mode == network::Mode::Loopback {
+    // The public Web runs scripts on the sites the user allows, so its
+    // sandbox check covers the script renderer too.
+    if scripting || mode == network::Mode::Public {
         renderer.audit_javascript()?;
-    } else if mode == network::Mode::Public {
-        renderer.audit()?;
     }
     let workspaces = Workspaces::new(
         url.clone(),
@@ -153,6 +153,11 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
             redraw = false;
         }
 
+        {
+            let browser = &mut tabs[active].browser;
+            browser.set_viewport(viewport);
+            browser.sync_scroll(width as i32);
+        }
         let event = if workspaces.is_some() {
             let mut interval = if tabs.iter().any(|tab| tab.browser.pending()) {
                 33
@@ -163,7 +168,8 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 interval = interval.min(remaining);
             }
             let Some(event) = events.wait_event_timeout(interval) else {
-                redraw |= tabs[active].browser.run_timer(width as i32);
+                // The frame the timer produces, if any, redraws when it arrives.
+                tabs[active].browser.run_timer(width as i32);
                 continue;
             };
             event
@@ -291,7 +297,15 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 y,
                 ..
             } if y >= BAR_HEIGHT => {
-                if let Some(focus) = page.focus_at(x, y - BAR_HEIGHT + browser.scroll) {
+                let page_y = y - BAR_HEIGHT + browser.scroll;
+                let focus = page.focus_at(x, page_y);
+                // Text fields and form buttons keep the browser's own handling;
+                // everything else goes to the page's scripts when they run.
+                let own_control = matches!(focus, Some(Focus::Control(index))
+                    if page.controls.get(index).is_some_and(|control| control.kind != ControlKind::ScriptButton));
+                if !own_control && browser.click_live(x, page_y, width as i32) {
+                    browser.focus = focus;
+                } else if let Some(focus) = focus {
                     browser.focus = Some(focus);
                     if address.activate(browser, page, focus, &video, width as i32) {
                         *page = browser.page(&mut fonts, width as i32)?;
@@ -348,6 +362,7 @@ impl Browser {
         url: reqwest::Url,
         renderer: std::sync::Arc<Renderer>,
         session: std::sync::Arc<network::Session>,
+        javascript: std::sync::Arc<Sites>,
     ) -> Self {
         Self {
             root: PathBuf::new(),
@@ -364,6 +379,7 @@ impl Browser {
                 url,
                 renderer,
                 session,
+                javascript,
                 scripting: false,
                 live: None,
                 timer_due: None,
@@ -373,6 +389,9 @@ impl Browser {
                 future: Vec::new(),
                 job: None,
                 width: 0,
+                height: 600,
+                sent_scroll: 0,
+                scroll_sent_at: Instant::now(),
                 protect: true,
                 blocked: network::Blocked::default(),
             }),
@@ -383,6 +402,16 @@ impl Browser {
         self.remote
             .as_ref()
             .is_some_and(|remote| remote.job.is_some())
+    }
+
+    /// A navigation is under way; script tasks and resizes do not count.
+    fn loading(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| {
+            remote
+                .job
+                .as_ref()
+                .is_some_and(|job| !matches!(job.action, Action::Script | Action::Resize))
+        })
     }
 
     fn resume(&mut self, width: i32) {
@@ -416,6 +445,13 @@ impl Browser {
         }
     }
 
+    /// The viewport height scripts see as `innerHeight`.
+    fn set_viewport(&mut self, height: i32) {
+        if let Some(remote) = &mut self.remote {
+            remote.height = height.max(1);
+        }
+    }
+
     fn poll_remote(&mut self, page: &mut Page, visit: &mut Option<reqwest::Url>) -> bool {
         use std::sync::mpsc::TryRecvError;
         let Some(remote) = &mut self.remote else {
@@ -432,14 +468,20 @@ impl Browser {
         let job = remote.job.take().expect("active job");
         match result {
             Ok(result) => {
-                if matches!(job.action, Action::Script) && result.page.javascript_failed {
+                if std::env::var_os("APOLLO_JS_LOG").is_some() {
+                    for error in &result.effects.errors {
+                        eprintln!("[js] {error}");
+                    }
+                }
+                remote.blocked.merge(result.script_blocked);
+                if matches!(job.action, Action::Script) && result.failed && !result.scripting {
                     remote.timer_due = None;
-                    self.message = Some(
-                        "Evento JavaScript interrompido. Use F5 para reiniciar a página.".into(),
-                    );
+                    remote.live = None;
+                    self.message =
+                        Some("JavaScript interrompido nesta página. Use F5 para reiniciar.".into());
                     return true;
                 }
-                if job.width != remote.width {
+                if job.width != remote.width && result.page.is_some() {
                     remote.start_job(
                         job.action,
                         result.url,
@@ -447,6 +489,7 @@ impl Browser {
                         result.live,
                         Update::Layout,
                     );
+                    remote.scripting = result.scripting;
                     return true;
                 }
                 match job.action {
@@ -477,23 +520,67 @@ impl Browser {
                 }
                 if let Some(blocked) = result.blocked {
                     remote.blocked = blocked;
+                    remote.blocked.merge(result.script_blocked);
                 }
-                if !matches!(job.action, Action::Resize | Action::Script) {
+                let navigation = !matches!(job.action, Action::Resize | Action::Script);
+                if navigation {
                     self.notice = None;
+                    remote.sent_scroll = self.scroll;
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);
                 remote.live = result.live;
+                remote.scripting = result.scripting;
+                // Pages that animate or poll get at most ten timer tasks a second.
                 remote.timer_due = result
-                    .page
-                    .javascript_timer_ms
-                    .map(|ms| Instant::now() + Duration::from_millis(u64::from(ms)));
-                *page = result.page;
-                self.message = page
-                    .javascript_failed
-                    .then(|| "Script inline interrompido ou inválido.".into());
-                if !matches!(job.action, Action::Resize | Action::Script) {
+                    .timer_ms
+                    .map(|ms| Instant::now() + Duration::from_millis(u64::from(ms.max(100))));
+                let page_changed = result.page.is_some();
+                if let Some(next) = result.page {
+                    *page = next;
+                }
+                self.message = (result.scripting && result.failed)
+                    .then(|| "JavaScript interrompido nesta página. Use F5 para reiniciar.".into());
+                if navigation {
                     self.reset_focus();
+                }
+                let effects = result.effects;
+                let quiet = !navigation
+                    && !page_changed
+                    && self.message.is_none()
+                    && effects.scroll.is_none()
+                    && effects.url.is_none();
+                if let Some(y) = effects.scroll {
+                    self.scroll = y;
+                }
+                let remote = self.remote.as_mut().expect("network tab");
+                if let Some(address) = effects.url
+                    && let Ok(url) = remote.session.mode().parse(&address)
+                    && url.origin() == remote.url.origin()
+                {
+                    remote.url = url;
+                }
+                let target = result.follow.or(effects.navigate);
+                if let Some(href) = target {
+                    match remote.session.mode().resolve_link(&remote.url, &href) {
+                        Ok(url) => remote.start(Action::Follow, url, None),
+                        Err(error) => self.message = Some(error),
+                    }
+                } else if let Some(delta) = effects.history {
+                    let width = remote.width;
+                    if delta < 0 {
+                        self.back_at(width);
+                    } else if delta > 0 {
+                        self.forward_at(width);
+                    }
+                } else if !effects.requests.is_empty()
+                    && let (Some(html), Some(live)) = (remote.html.clone(), remote.live.clone())
+                {
+                    remote.requests_job(html, live, effects.requests);
+                }
+                // A script task that changed nothing on screen needs no redraw.
+                if quiet {
+                    return false;
                 }
             }
             Err(error) => {
@@ -543,7 +630,7 @@ impl Browser {
             .remote
             .as_mut()
             .filter(|remote| remote.scripting)
-            .ok_or("JavaScript está disponível no modo window-js.")?;
+            .ok_or("JavaScript está desligado nesta página.")?;
         if remote.job.is_some() || !valid_script_id(id) {
             return Err("Clique JavaScript indisponível.".into());
         }
@@ -558,9 +645,65 @@ impl Browser {
             remote.url.clone(),
             Some(input),
             Some(live),
-            Update::Click(id.to_owned()),
+            Update::ClickId(id.to_owned()),
         );
         Ok(())
+    }
+
+    /// Sends a click at page coordinates to the page's scripts, which decide
+    /// whether a link under it is followed. Returns false when the page has
+    /// no running scripts, so the caller handles the click itself.
+    fn click_live(&mut self, x: i32, y: i32, width: i32) -> bool {
+        let Some(remote) = &mut self.remote else {
+            return false;
+        };
+        if !remote.scripting {
+            return false;
+        }
+        let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone()) else {
+            return false;
+        };
+        if remote.job.is_none() {
+            remote.width = width;
+            remote.start_job(
+                Action::Script,
+                remote.url.clone(),
+                Some(input),
+                Some(live),
+                Update::Click { x, y },
+            );
+        }
+        true
+    }
+
+    /// Tells the page's scripts where the user scrolled, at most a few
+    /// times per second, so lazy loading and sticky headers react.
+    fn sync_scroll(&mut self, width: i32) -> bool {
+        let scroll = self.scroll;
+        let Some(remote) = &mut self.remote else {
+            return false;
+        };
+        if !remote.scripting
+            || remote.job.is_some()
+            || remote.sent_scroll == scroll
+            || remote.scroll_sent_at.elapsed() < Duration::from_millis(150)
+        {
+            return false;
+        }
+        let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone()) else {
+            return false;
+        };
+        remote.sent_scroll = scroll;
+        remote.scroll_sent_at = Instant::now();
+        remote.width = width;
+        remote.start_job(
+            Action::Script,
+            remote.url.clone(),
+            Some(input),
+            Some(live),
+            Update::Scroll(scroll),
+        );
+        true
     }
 
     fn timer_wait(&self) -> Option<u32> {
@@ -801,10 +944,58 @@ impl Browser {
     }
 }
 
+/// Sites where JavaScript runs, per workspace. Local `window-js` sessions
+/// run it everywhere; on the public Web it is off unless the user turned it
+/// on for the site with Ctrl+J.
+#[derive(Default)]
+pub(super) struct Sites {
+    everywhere: bool,
+    hosts: std::sync::RwLock<std::collections::BTreeSet<String>>,
+}
+
+impl Sites {
+    pub(super) fn everywhere() -> Self {
+        Self {
+            everywhere: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn listed(hosts: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            everywhere: false,
+            hosts: std::sync::RwLock::new(hosts.into_iter().collect()),
+        }
+    }
+
+    pub(super) fn enabled(&self, url: &reqwest::Url) -> bool {
+        self.everywhere
+            || url
+                .host_str()
+                .is_some_and(|host| self.hosts.read().is_ok_and(|hosts| hosts.contains(host)))
+    }
+
+    pub(super) fn set(&self, host: &str, enabled: bool) {
+        if let Ok(mut hosts) = self.hosts.write() {
+            if enabled {
+                hosts.insert(host.to_owned());
+            } else {
+                hosts.remove(host);
+            }
+        }
+    }
+
+    pub(super) fn is_everywhere(&self) -> bool {
+        self.everywhere
+    }
+}
+
 struct Remote {
     url: reqwest::Url,
     renderer: std::sync::Arc<Renderer>,
     session: std::sync::Arc<network::Session>,
+    javascript: std::sync::Arc<Sites>,
+    /// Whether the page shown runs scripts.
     scripting: bool,
     live: Option<LiveSession>,
     timer_due: Option<Instant>,
@@ -814,6 +1005,10 @@ struct Remote {
     future: Vec<(reqwest::Url, i32)>,
     job: Option<Job>,
     width: i32,
+    height: i32,
+    /// The scroll position scripts last heard about.
+    sent_scroll: i32,
+    scroll_sent_at: Instant,
     /// Ad and tracker blocking for this tab. F12 pauses it until reenabled.
     protect: bool,
     blocked: network::Blocked,
@@ -840,11 +1035,43 @@ type LiveSession = std::sync::Arc<LiveRenderer>;
 
 struct Rendered {
     blocked: Option<network::Blocked>,
+    /// Requests from scripts the shield refused.
+    script_blocked: network::Blocked,
     url: reqwest::Url,
     html: std::sync::Arc<RenderInput>,
-    page: Page,
+    /// `None` when scripts ran without changing the page.
+    page: Option<Page>,
     live: Option<LiveSession>,
+    scripting: bool,
+    failed: bool,
+    timer_ms: Option<u32>,
+    effects: crate::javascript::Effects,
+    follow: Option<String>,
 }
+
+#[cfg(test)]
+impl Rendered {
+    fn plain(url: reqwest::Url, html: std::sync::Arc<RenderInput>, page: Page) -> Self {
+        Self {
+            blocked: None,
+            script_blocked: network::Blocked::default(),
+            url,
+            html,
+            page: Some(page),
+            live: None,
+            scripting: false,
+            failed: false,
+            timer_ms: None,
+            effects: crate::javascript::Effects::default(),
+            follow: None,
+        }
+    }
+}
+
+/// Rounds of script requests carried out before a frame is shown, so a page
+/// that loads its content with `fetch` appears complete.
+const NETWORK_ROUNDS: usize = 6;
+const NETWORK_WAIT: Duration = Duration::from_secs(6);
 
 impl Remote {
     fn start(
@@ -864,11 +1091,46 @@ impl Remote {
         live: Option<LiveSession>,
         update: Update,
     ) {
+        self.spawn_job(action, url, html, live, update, Vec::new());
+    }
+
+    /// Carries out requests scripts made in the last task, then delivers
+    /// the responses.
+    fn requests_job(
+        &mut self,
+        html: std::sync::Arc<RenderInput>,
+        live: LiveSession,
+        requests: Vec<crate::javascript::NetRequest>,
+    ) {
+        self.spawn_job(
+            Action::Script,
+            self.url.clone(),
+            Some(html),
+            Some(live),
+            Update::Layout,
+            requests,
+        );
+    }
+
+    fn spawn_job(
+        &mut self,
+        action: Action,
+        url: reqwest::Url,
+        html: Option<std::sync::Arc<RenderInput>>,
+        live: Option<LiveSession>,
+        update: Update,
+        requests: Vec<crate::javascript::NetRequest>,
+    ) {
         let renderer = self.renderer.clone();
         let session = self.session.clone();
-        let scripting = self.scripting;
+        let scripting = if html.is_some() {
+            self.scripting
+        } else {
+            self.javascript.enabled(&url)
+        };
         let protect = self.protect;
         let width = self.width;
+        let height = self.height;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = (|| {
@@ -899,21 +1161,84 @@ impl Remote {
                         (url, std::sync::Arc::new(input))
                     }
                 };
-                let (live, page) = if let Some(live) = live {
-                    let page = live.draw(width, update)?;
-                    (Some(live), page)
+                let mut script_blocked = network::Blocked::default();
+                let (live, mut frame) = if let Some(live) = live {
+                    let update = if requests.is_empty() {
+                        update
+                    } else {
+                        let (responses, count) =
+                            subresources::script_requests(&session, &url, requests, protect);
+                        script_blocked.merge(count);
+                        Update::Network(responses)
+                    };
+                    let frame = live.draw(width, height, update)?;
+                    (Some(live), frame)
                 } else if scripting {
-                    let (worker, page) = renderer.open_javascript(html.clone(), width)?;
-                    (Some(std::sync::Arc::new(worker)), page)
+                    let (cookies, storage) = session.script_data(&url);
+                    let config = crate::javascript::Config {
+                        width,
+                        height,
+                        cookies,
+                        storage,
+                        probe: std::env::var("APOLLO_JS_PROBE").ok(),
+                    };
+                    let (worker, frame) =
+                        renderer.open_javascript(html.clone(), config, width, height)?;
+                    (Some(std::sync::Arc::new(worker)), frame)
                 } else {
-                    (None, renderer.render(&html, width)?)
+                    let frame = Frame {
+                        page: Some(renderer.render(&html, width)?),
+                        ..Frame::default()
+                    };
+                    (None, frame)
                 };
+                let mut effects = std::mem::take(&mut frame.effects);
+                let started = Instant::now();
+                if let Some(live) = &live {
+                    for _ in 0..NETWORK_ROUNDS {
+                        session.store_script_data(&url, &effects.cookies, &effects.storage);
+                        effects.cookies.clear();
+                        effects.storage.clear();
+                        if effects.requests.is_empty()
+                            || started.elapsed() >= NETWORK_WAIT
+                            || effects.navigate.is_some()
+                            || frame.follow.is_some()
+                        {
+                            break;
+                        }
+                        let requests = std::mem::take(&mut effects.requests);
+                        let (responses, count) =
+                            subresources::script_requests(&session, &url, requests, protect);
+                        script_blocked.merge(count);
+                        let next = live.draw(width, height, Update::Network(responses))?;
+                        frame.page = next.page.or(frame.page.take());
+                        frame.failed = next.failed;
+                        frame.timer_ms = next.timer_ms;
+                        frame.follow = next.follow.or(frame.follow.take());
+                        let more = next.effects;
+                        effects.requests = more.requests;
+                        effects.navigate = more.navigate.or(effects.navigate);
+                        effects.url = more.url.or(effects.url);
+                        effects.history = more.history.or(effects.history);
+                        effects.scroll = more.scroll.or(effects.scroll);
+                        effects.cookies = more.cookies;
+                        effects.storage = more.storage;
+                        effects.errors.extend(more.errors);
+                    }
+                    session.store_script_data(&url, &effects.cookies, &effects.storage);
+                }
                 Ok(Rendered {
                     blocked,
+                    script_blocked,
                     url,
                     html,
-                    page,
+                    page: frame.page,
+                    scripting: live.is_some() && !frame.failed,
                     live,
+                    failed: frame.failed,
+                    timer_ms: frame.timer_ms,
+                    effects,
+                    follow: frame.follow,
                 })
             })();
             let _ = sender.send(result);
@@ -923,6 +1248,28 @@ impl Remote {
             action,
             width,
         });
+    }
+}
+
+/// Text measurement for a long-lived renderer: one font context for the
+/// whole process, shared by every layout of its document.
+pub(crate) struct WorkerFonts(Fonts<'static>);
+
+impl WorkerFonts {
+    pub(crate) fn new() -> Result<Self, String> {
+        let ttf: &'static Sdl2TtfContext = Box::leak(Box::new(
+            sdl2::ttf::init().map_err(|error| error.to_string())?,
+        ));
+        Ok(Self(Fonts::new(ttf, FontPaths::sandbox())))
+    }
+
+    pub(crate) fn layout(
+        &mut self,
+        nodes: &[Node],
+        assets: Assets,
+        width: i32,
+    ) -> Result<Page, String> {
+        layout_with_fonts(nodes, assets, &mut self.0, width)
     }
 }
 
@@ -1110,14 +1457,35 @@ fn paint(
     browser: &Browser,
     viewport: i32,
 ) -> Result<(), String> {
-    for command in &page.commands {
+    // Fixed elements stay put while the page scrolls and paint over it.
+    let mut pinned = vec![
+        false;
+        if page.fixed.is_empty() {
+            0
+        } else {
+            page.commands.len()
+        }
+    ];
+    for &(start, end) in &page.fixed {
+        for flag in pinned.iter_mut().take(end).skip(start) {
+            *flag = true;
+        }
+    }
+    let order = (0..page.commands.len())
+        .filter(|&index| !pinned.get(index).copied().unwrap_or(false))
+        .map(|index| (index, browser.scroll))
+        .chain(page.fixed.iter().flat_map(|&(start, end)| {
+            (start..end.min(page.commands.len())).map(|index| (index, 0))
+        }));
+    for (index, scroll) in order {
+        let command = &page.commands[index];
         let bounds = match command {
             Paint::Fill(bounds, _)
             | Paint::Text { bounds, .. }
             | Paint::Image { bounds, .. }
             | Paint::Control { bounds, .. } => bounds,
         };
-        let y = bounds.y - browser.scroll;
+        let y = bounds.y - scroll;
         if y >= viewport || y + bounds.height <= 0 || bounds.width == 0 {
             continue;
         }
@@ -1274,6 +1642,7 @@ mod tests {
                 std::env::current_exe().unwrap(),
             ))?),
             std::sync::Arc::new(network::Session::new(None, 0, 0)?),
+            std::sync::Arc::new(Sites::default()),
         );
         let remote = browser.remote.as_mut().unwrap();
         remote.width = 320;
@@ -1302,13 +1671,11 @@ mod tests {
         let html = "<p>segunda</p>".to_owned();
         let next_page = layout(&parse(&html).unwrap(), 320, |_, _| 12);
         sender
-            .send(Ok(Rendered {
-                blocked: None,
-                url: next.clone(),
-                html: std::sync::Arc::new(RenderInput::new(html)),
-                page: next_page,
-                live: None,
-            }))
+            .send(Ok(Rendered::plain(
+                next.clone(),
+                std::sync::Arc::new(RenderInput::new(html)),
+                next_page,
+            )))
             .unwrap();
         assert!(browser.poll_remote(&mut page, &mut visit));
         assert_eq!(visit.as_ref(), Some(&next));
@@ -1339,6 +1706,7 @@ mod tests {
             network::Mode::Loopback.parse("http://127.0.0.1:8080/")?,
             std::sync::Arc::new(Renderer::new(&fonts.paths)?),
             std::sync::Arc::new(network::Session::new(None, 0, 0)?),
+            std::sync::Arc::new(Sites::default()),
         );
         let blank = remote.page(&mut fonts, 320)?;
         draw(&mut canvas, &mut fonts, &blank, &remote, 320, 126)?;

@@ -1,6 +1,6 @@
 //! The document renderer communicates over bounded stdin and stdout messages.
 mod live;
-pub use live::{LiveRenderer, Update, run as run_live};
+pub use live::{Frame, LiveRenderer, Update, run as run_live};
 
 use crate::desktop::FontPaths;
 use crate::subresources::{self, Fetched, RenderInput};
@@ -92,42 +92,56 @@ impl Renderer {
     }
 
     pub fn audit_javascript(&self) -> Result<(), String> {
+        use crate::javascript::Config;
         self.audit()?;
+        let text = |page: &Option<Page>, expected: &str| {
+            page.as_ref().is_some_and(|page| {
+                page.commands.iter().any(|command| {
+                    matches!(command, apollo_engine::layout::Paint::Text { value, .. } if value == expected)
+                })
+            })
+        };
         let input = RenderInput::new(include_str!("../../fixtures/javascript-local.html").into());
         let renderer = self.clone();
         // Match the UI: the navigation task ends before its document receives clicks.
-        let (worker, first) =
-            thread::spawn(move || renderer.open_javascript(std::sync::Arc::new(input), 500))
-                .join()
-                .map_err(|_| "Falha na tarefa de abertura JavaScript.")??;
-        let click = worker.draw(500, Update::Click("counter".into()))?;
-        let resize = worker.draw(320, Update::Layout)?;
-        let next = worker.draw(320, Update::Click("counter".into()))?;
-        for (page, expected) in [
+        let (worker, first) = thread::spawn(move || {
+            renderer.open_javascript(std::sync::Arc::new(input), Config::default(), 500, 400)
+        })
+        .join()
+        .map_err(|_| "Falha na tarefa de abertura JavaScript.")??;
+        let click = worker.draw(500, 400, Update::ClickId("counter".into()))?;
+        let resize = worker.draw(320, 400, Update::Layout)?;
+        let next = worker.draw(320, 400, Update::ClickId("counter".into()))?;
+        for (frame, expected) in [
             (&first, "Cliques-0"),
             (&click, "Cliques-1"),
             (&resize, "Cliques-1"),
             (&next, "Cliques-2"),
         ] {
-            if page.javascript_failed || !page.commands.iter().any(|command| {
-                matches!(command, apollo_engine::layout::Paint::Text { value, .. } if value == expected)
-            }) {
-                return Err("O renderizador isolado não confirmou estado JavaScript persistente.".into());
+            if frame.failed || !text(&frame.page, expected) {
+                return Err(
+                    "O renderizador isolado não confirmou estado JavaScript persistente.".into(),
+                );
             }
         }
         let input = RenderInput::new(
             "<p id='test'>Espera</p><script>setTimeout(() => { document.getElementById('test').textContent = 'Tempo-ok'; }, 10);</script>".into(),
         );
-        let (worker, first) = self.open_javascript(std::sync::Arc::new(input), 500)?;
+        let (worker, first) =
+            self.open_javascript(std::sync::Arc::new(input), Config::default(), 500, 400)?;
         let delay = first
-            .javascript_timer_ms
+            .page
+            .as_ref()
+            .and_then(|page| page.javascript_timer_ms)
             .ok_or("O timer não foi agendado.")?;
         thread::sleep(Duration::from_millis(u64::from(delay) + 5));
-        let settled = worker.draw(500, Update::Timer)?;
-        if settled.javascript_failed || settled.javascript_timer_ms.is_some()
-            || !settled.commands.iter().any(|command| {
-                matches!(command, apollo_engine::layout::Paint::Text { value, .. } if value == "Tempo-ok")
-            })
+        let settled = worker.draw(500, 400, Update::Timer)?;
+        if settled.failed
+            || settled
+                .page
+                .as_ref()
+                .is_none_or(|page| page.javascript_timer_ms.is_some())
+            || !text(&settled.page, "Tempo-ok")
         {
             return Err("O renderizador isolado não confirmou o timer JavaScript.".into());
         }
@@ -193,12 +207,23 @@ impl Renderer {
     }
 
     fn command(&self) -> Command {
+        self.limited(512, 2)
+    }
+
+    /// A document with scripts keeps its renderer while the tab shows it, so
+    /// its CPU limit covers the whole visit rather than one layout.
+    fn live_command(&self) -> Command {
+        self.limited(1024, 120)
+    }
+
+    fn limited(&self, memory_mib: u64, cpu_seconds: u32) -> Command {
         let mut command = Command::new("/usr/bin/prlimit");
+        let memory = memory_mib * 1024 * 1024;
         command
             .env_clear()
+            .arg(format!("--as={memory}:{memory}"))
+            .arg(format!("--cpu={cpu_seconds}:{cpu_seconds}"))
             .args([
-                "--as=536870912:536870912",
-                "--cpu=2:2",
                 "--core=0:0",
                 "--",
                 "/usr/bin/bwrap",

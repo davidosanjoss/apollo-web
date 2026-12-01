@@ -2,6 +2,7 @@ mod blocklist;
 mod shield;
 
 use crate::cache::Cache;
+use crate::javascript::{NetRequest, NetResponse, RequestKind, StorageWrite};
 use apollo_engine::MAX_INPUT_BYTES;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub(crate) use blocklist::Blocklist;
@@ -17,7 +18,7 @@ use reqwest::{
 };
 pub(crate) use shield::{Blocked, Shield, clean_url, update as update_filters};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashMap, VecDeque},
     io::Read,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
@@ -25,6 +26,71 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REDIRECTS: usize = 4;
+/// `fetch` and `XMLHttpRequest` from scripts.
+const SCRIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_SCRIPT_RESPONSE: usize = 4 * 1024 * 1024;
+/// `localStorage` per origin and cookies set by scripts per site.
+const MAX_SITE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_SITE_COOKIES: usize = 180;
+const MAX_SITES: usize = 512;
+const SCRIPT_MIMES: &[&str] = &[
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "application/ecmascript",
+];
+
+/// What scripts of one origin keep in a workspace: cookies written through
+/// `document.cookie` and `localStorage`. Both live in memory until the
+/// browser closes or the workspace's cookies are cleared, and cookies set by
+/// scripts are never sent to servers.
+#[derive(Default)]
+struct SiteData {
+    cookies: BTreeMap<String, String>,
+    storage: BTreeMap<String, String>,
+}
+
+impl SiteData {
+    fn bytes(&self) -> usize {
+        self.storage
+            .iter()
+            .chain(&self.cookies)
+            .map(|(key, value)| key.len() + value.len())
+            .sum()
+    }
+}
+
+/// Request headers scripts may not set, as in browsers, plus cookies.
+fn forbidden_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("proxy-")
+        || name.starts_with("sec-")
+        || matches!(
+            name.as_str(),
+            "accept-charset"
+                | "accept-encoding"
+                | "access-control-request-headers"
+                | "access-control-request-method"
+                | "connection"
+                | "content-length"
+                | "cookie"
+                | "cookie2"
+                | "date"
+                | "dnt"
+                | "expect"
+                | "host"
+                | "keep-alive"
+                | "origin"
+                | "referer"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "user-agent"
+                | "via"
+        )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -245,6 +311,7 @@ pub struct Session {
     quota: Mutex<u64>,
     navigation: Mutex<()>,
     memory: Mutex<MemoryCache>,
+    sites: Mutex<HashMap<String, SiteData>>,
 }
 
 impl Session {
@@ -276,6 +343,7 @@ impl Session {
                 quota: memory,
                 entries: VecDeque::new(),
             }),
+            sites: Mutex::new(HashMap::new()),
         };
         session.set_quota(quota)?;
         Ok(session)
@@ -305,6 +373,9 @@ impl Session {
     }
 
     pub fn clear_cookies(&self) -> Result<(), String> {
+        if let Ok(mut sites) = self.sites.lock() {
+            sites.clear();
+        }
         let replacement = Connection::new(self.mode)?;
         let mut current = self.connection.write().map_err(|error| error.to_string())?;
         *current = replacement;
@@ -357,9 +428,6 @@ impl Session {
         protect: bool,
     ) -> Result<Vec<u8>, String> {
         use apollo_engine::layout::assets::ResourceKind;
-        if kind == ResourceKind::Script && self.mode != Mode::Loopback {
-            return Err("Scripts externos exigem o modo local.".into());
-        }
         let connection = self
             .connection
             .read()
@@ -368,7 +436,7 @@ impl Session {
         let mimes: &[&str] = match kind {
             ResourceKind::Css => &["text/css"],
             ResourceKind::Image => &["image/png", "image/jpeg", "image/jpg", "image/svg+xml"],
-            ResourceKind::Script => &["text/javascript", "application/javascript"],
+            ResourceKind::Script => SCRIPT_MIMES,
         };
         for _ in 0..=MAX_REDIRECTS {
             url = self.mode.subresource(origin, url.as_str())?;
@@ -438,6 +506,255 @@ impl Session {
             return Ok(body);
         }
         Err("Subrecurso expirado ou com redirecionamentos demais.".into())
+    }
+
+    /// Cookies and `localStorage` that scripts of `url` kept in this workspace.
+    pub fn script_data(&self, url: &Url) -> (String, BTreeMap<String, String>) {
+        let key = url.origin().ascii_serialization();
+        let Ok(sites) = self.sites.lock() else {
+            return Default::default();
+        };
+        sites.get(&key).map_or_else(Default::default, |site| {
+            let cookies = site
+                .cookies
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            (cookies, site.storage.clone())
+        })
+    }
+
+    /// Stores what scripts of `url` wrote, within the per-site budget.
+    pub fn store_script_data(&self, url: &Url, cookies: &[String], storage: &[StorageWrite]) {
+        if cookies.is_empty() && storage.is_empty() {
+            return;
+        }
+        let key = url.origin().ascii_serialization();
+        let Ok(mut sites) = self.sites.lock() else {
+            return;
+        };
+        if !sites.contains_key(&key) && sites.len() >= MAX_SITES {
+            return;
+        }
+        let site = sites.entry(key).or_default();
+        for cookie in cookies {
+            let mut parts = cookie.split(';');
+            let pair = parts.next().unwrap_or_default();
+            let (name, value) = pair.split_once('=').unwrap_or(("", pair));
+            let (name, value) = (name.trim().to_owned(), value.trim().to_owned());
+            let expired = parts.any(|attribute| {
+                let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
+                key.trim().eq_ignore_ascii_case("max-age")
+                    && value.trim().parse::<i64>().is_ok_and(|age| age <= 0)
+            });
+            if expired {
+                site.cookies.remove(&name);
+            } else if site.cookies.len() < MAX_SITE_COOKIES || site.cookies.contains_key(&name) {
+                site.cookies.insert(name, value);
+            }
+        }
+        for write in storage {
+            match write {
+                StorageWrite::Set(key, value) => {
+                    let old = site.storage.insert(key.clone(), value.clone());
+                    if site.bytes() > MAX_SITE_BYTES {
+                        match old {
+                            Some(old) => site.storage.insert(key.clone(), old),
+                            None => site.storage.remove(key),
+                        };
+                    }
+                }
+                StorageWrite::Remove(key) => {
+                    site.storage.remove(key);
+                }
+                StorageWrite::Clear => site.storage.clear(),
+            }
+        }
+    }
+
+    /// Carries out a request a script of `origin` made: a script, image or
+    /// stylesheet through the same rules as the page's own, or a `fetch`.
+    /// Blocked requests are counted in `blocked`.
+    pub fn script_request(
+        &self,
+        origin: &Url,
+        request: &NetRequest,
+        protect: bool,
+        blocked: &mut Blocked,
+    ) -> NetResponse {
+        use apollo_engine::layout::assets::ResourceKind;
+        let result = (|| {
+            let url = self.mode.subresource(origin, &request.url)?;
+            let kind = match request.kind {
+                RequestKind::Script => ResourceKind::Script,
+                RequestKind::Image => ResourceKind::Image,
+                RequestKind::Css => ResourceKind::Css,
+                RequestKind::Fetch => {
+                    if protect
+                        && let Some(category) = self
+                            .shield
+                            .as_ref()
+                            .and_then(|shield| shield.check_type(&url, origin, "xmlhttprequest"))
+                    {
+                        blocked.add(category);
+                        return Err("Bloqueado pelo escudo.".to_owned());
+                    }
+                    return self.script_fetch(origin, url, request);
+                }
+            };
+            if protect && let Some(category) = self.blocked(origin, &url, kind) {
+                blocked.add(category);
+                return Err("Bloqueado pelo escudo.".to_owned());
+            }
+            let limit = match kind {
+                ResourceKind::Script => crate::subresources::MAX_SCRIPT,
+                _ => 512 * 1024,
+            };
+            let deadline = Instant::now() + TIMEOUT;
+            let body = self.resource(origin, url.clone(), kind, deadline, limit, protect)?;
+            Ok(NetResponse {
+                id: request.id,
+                status: 200,
+                status_text: "OK".into(),
+                url: url.to_string(),
+                body,
+                ..NetResponse::default()
+            })
+        })();
+        result.unwrap_or_else(|error| NetResponse {
+            id: request.id,
+            error: Some(error),
+            ..NetResponse::default()
+        })
+    }
+
+    /// `fetch` and `XMLHttpRequest`. Requests to another origin never carry
+    /// cookies, and their responses reach the script only when the server
+    /// allows it with CORS. Same-origin requests share the page's cookies.
+    fn script_fetch(
+        &self,
+        origin: &Url,
+        mut url: Url,
+        request: &NetRequest,
+    ) -> Result<NetResponse, String> {
+        use reqwest::header::{HeaderName, HeaderValue, ORIGIN};
+        let page_origin = origin.origin();
+        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+            .map_err(|_| "Método inválido.".to_owned())?;
+        let start = Instant::now();
+        let connection = self
+            .connection
+            .read()
+            .map_err(|error| error.to_string())?
+            .clone();
+        for _ in 0..=MAX_REDIRECTS {
+            self.blocklist.check(&url)?;
+            let cross = url.origin() != page_origin;
+            if cross && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+                return Err("Método não permitido para outra origem.".into());
+            }
+            let remaining = SCRIPT_REQUEST_TIMEOUT.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err("Tempo esgotado.".into());
+            }
+            let client = if cross {
+                &connection.anonymous
+            } else {
+                &connection.client
+            };
+            let mut builder = client
+                .request(method.clone(), url.clone())
+                .timeout(remaining);
+            for (name, value) in &request.headers {
+                if forbidden_header(name) {
+                    continue;
+                }
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(value),
+                ) {
+                    builder = builder.header(name, value);
+                }
+            }
+            if cross || method != reqwest::Method::GET {
+                builder = builder.header(ORIGIN, page_origin.ascii_serialization());
+            }
+            if let Some(body) = &request.body {
+                builder = builder.body(body.clone());
+            }
+            let _navigation = if cross {
+                None
+            } else {
+                Some(self.navigation.lock().map_err(|error| error.to_string())?)
+            };
+            let response = builder
+                .send()
+                .map_err(|error| error.without_url().to_string())?;
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
+                && matches!(method.as_str(), "GET" | "HEAD")
+                && let Some(location) = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+            {
+                url = self.mode.subresource(&url, location)?;
+                continue;
+            }
+            if cross {
+                let allowed = response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| {
+                        value.trim() == "*" || value.trim() == page_origin.ascii_serialization()
+                    });
+                if !allowed {
+                    return Err("CORS: a origem não autorizou a leitura.".into());
+                }
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_SCRIPT_RESPONSE as u64)
+            {
+                return Err("Resposta acima do limite.".into());
+            }
+            let headers = response
+                .headers()
+                .iter()
+                .filter(|(name, _)| *name != SET_COOKIE && name.as_str() != "set-cookie2")
+                .take(64)
+                .filter_map(|(name, value)| {
+                    let value = value.to_str().ok()?;
+                    (value.len() <= 8192).then(|| (name.as_str().to_owned(), value.to_owned()))
+                })
+                .collect();
+            let status_text = response
+                .status()
+                .canonical_reason()
+                .unwrap_or_default()
+                .to_owned();
+            let mut body = Vec::new();
+            response
+                .take(MAX_SCRIPT_RESPONSE as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(|error| error.to_string())?;
+            if body.len() > MAX_SCRIPT_RESPONSE {
+                return Err("Resposta acima do limite.".into());
+            }
+            return Ok(NetResponse {
+                id: request.id,
+                status,
+                status_text,
+                url: url.to_string(),
+                headers,
+                body,
+                error: None,
+                cors: cross,
+            });
+        }
+        Err("Redirecionamentos demais.".into())
     }
 
     pub fn fetch(&self, url: Url, refresh: bool) -> Result<(Url, String), String> {

@@ -1,3 +1,6 @@
+//! The page's own scripts, in the order a browser runs them: parser-blocking
+//! scripts first, then `defer` scripts, then `async` ones.
+
 use super::document::attr;
 use crate::subresources::{Fetched, MAX_SCRIPT, SCRIPT_BUDGET};
 use apollo_engine::{
@@ -16,19 +19,42 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_SCRIPTS: usize = 32;
-const MAX_INLINE: usize = 64 * 1024;
+const MAX_SCRIPTS: usize = 256;
+const MAX_INLINE: usize = 2 * 1024 * 1024;
 
 pub(super) struct Scripts {
-    pub classic: Vec<String>,
+    pub classic: Vec<Classic>,
     pub modules: Vec<ModuleRoot>,
     base: Option<Url>,
     sources: Rc<HashMap<String, String>>,
 }
 
+pub(super) struct Classic {
+    /// Position of the `<script>` among the document's elements.
+    pub element: usize,
+    pub name: String,
+    pub source: String,
+}
+
 pub(super) enum ModuleRoot {
     Inline(String, String),
     External(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Timing {
+    Blocking,
+    Defer,
+    Async,
+}
+
+/// Parses the document address scripts resolve against: HTTP or HTTPS.
+pub(super) fn base_url(base: &str) -> Result<Url, String> {
+    let url = Url::parse(base).map_err(|error| error.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Base de scripts inválida.".into());
+    }
+    Ok(url)
 }
 
 impl Scripts {
@@ -37,9 +63,7 @@ impl Scripts {
         base: Option<&str>,
         fetched: &[Fetched],
     ) -> Result<Self, String> {
-        let base = base
-            .map(|base| crate::network::Mode::Loopback.parse(base))
-            .transpose()?;
+        let base = base.map(base_url).transpose()?;
         let mut bytes = 0;
         let mut sources = HashMap::new();
         for item in fetched
@@ -64,15 +88,23 @@ impl Scripts {
             base,
             sources: Rc::new(sources),
         };
-        result.visit(nodes, &mut 0, &mut 0)?;
+        let mut classic = Vec::new();
+        result.visit(nodes, false, &mut 0, &mut 0, &mut 0, &mut classic)?;
+        // A stable sort keeps document order inside each group.
+        classic.sort_by_key(|(timing, _)| *timing);
+        result.classic = classic.into_iter().map(|(_, script)| script).collect();
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         &mut self,
         nodes: &[Node],
+        inert: bool,
+        elements: &mut usize,
         count: &mut usize,
         inline_bytes: &mut usize,
+        classic: &mut Vec<(Timing, Classic)>,
     ) -> Result<(), String> {
         for node in nodes {
             let Node::Element {
@@ -83,20 +115,31 @@ impl Scripts {
             else {
                 continue;
             };
-            if name == "template" {
-                continue;
-            }
-            if name != "script" {
-                self.visit(children, count, inline_bytes)?;
+            let element = *elements;
+            *elements += 1;
+            if name != "script" || inert {
+                // Template contents are counted but never run.
+                let inert = inert || name == "template";
+                self.visit(children, inert, elements, count, inline_bytes, classic)?;
                 continue;
             }
             let Some(module) = script_type(attrs) else {
                 continue;
             };
+            if attr(attrs, "nomodule").is_some() {
+                continue;
+            }
             *count += 1;
             if *count > MAX_SCRIPTS {
                 return Err("Quantidade de scripts acima do limite.".into());
             }
+            let timing = if attr(attrs, "async").is_some() {
+                Timing::Async
+            } else if attr(attrs, "defer").is_some() {
+                Timing::Defer
+            } else {
+                Timing::Blocking
+            };
             if let Some(href) = attr(attrs, "src") {
                 let Some(url) = self.base.as_ref().and_then(|base| resolve(base, href)) else {
                     continue;
@@ -105,7 +148,14 @@ impl Scripts {
                     if module {
                         self.modules.push(ModuleRoot::External(url.to_string()));
                     } else {
-                        self.classic.push(source.clone());
+                        classic.push((
+                            timing,
+                            Classic {
+                                element,
+                                name: url.to_string(),
+                                source: source.clone(),
+                            },
+                        ));
                     }
                 }
                 continue;
@@ -129,7 +179,15 @@ impl Scripts {
                     ));
                 }
             } else {
-                self.classic.push(source);
+                // Inline scripts ignore `async` and `defer`.
+                classic.push((
+                    Timing::Blocking,
+                    Classic {
+                        element,
+                        name: format!("inline-{count}"),
+                        source,
+                    },
+                ));
             }
         }
         Ok(())
@@ -152,9 +210,9 @@ impl Scripts {
             return Ok(Vec::new());
         }
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
-        runtime.set_memory_limit(32 * 1024 * 1024);
-        runtime.set_max_stack_size(512 * 1024);
-        let deadline = Instant::now() + Duration::from_millis(100);
+        runtime.set_memory_limit(64 * 1024 * 1024);
+        runtime.set_max_stack_size(1024 * 1024);
+        let deadline = Instant::now() + Duration::from_millis(500);
         runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
         let missing = Rc::new(RefCell::new(BTreeSet::new()));
         self.install(&runtime, Some(missing.clone()));
@@ -180,7 +238,8 @@ fn resolve(base: &Url, href: &str) -> Option<Url> {
     if href.trim().is_empty() {
         return None;
     }
-    crate::network::Mode::Loopback.resolve(base, href).ok()
+    let url = base.join(href.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 struct SameOrigin(Url);

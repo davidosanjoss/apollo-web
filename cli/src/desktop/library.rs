@@ -34,7 +34,11 @@ struct Data {
     favorites: Vec<String>,
     history: Vec<String>,
     history_enabled: bool,
+    /// Hosts where the user turned JavaScript on with Ctrl+J.
+    javascript: Vec<String>,
 }
+
+const JAVASCRIPT_LIMIT: usize = 512;
 
 pub(super) struct Library {
     file: Option<PathBuf>,
@@ -104,6 +108,29 @@ impl Library {
             data.history.truncate(HISTORY_LIMIT);
             true
         })
+    }
+
+    pub(super) fn javascript_hosts(&self) -> Vec<String> {
+        self.data.javascript.clone()
+    }
+
+    /// Turns JavaScript on or off for a host and returns the new state.
+    pub(super) fn toggle_javascript(&mut self, host: &str) -> Result<bool, String> {
+        if host.is_empty() || host.len() > 253 {
+            return Err("Endereço sem nome de site.".into());
+        }
+        let enabled = !self.data.javascript.iter().any(|item| item == host);
+        self.change(|data| {
+            data.javascript.retain(|item| item != host);
+            if enabled {
+                if data.javascript.len() >= JAVASCRIPT_LIMIT {
+                    data.javascript.remove(0);
+                }
+                data.javascript.push(host.to_owned());
+            }
+            true
+        })?;
+        Ok(enabled)
     }
 
     fn entries(&self, list: List) -> &[String] {
@@ -339,6 +366,14 @@ fn read(path: &Path) -> io::Result<Data> {
     let data: Data = serde_json::from_slice(&bytes)?;
     if data.favorites.len() > FAVORITE_LIMIT
         || data.history.len() > HISTORY_LIMIT
+        || data.javascript.len() > JAVASCRIPT_LIMIT
+        || data.javascript.iter().any(|host| {
+            host.is_empty()
+                || host.len() > 253
+                || !host.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '[' | ']' | ':')
+                })
+        })
         || data.favorites.iter().chain(&data.history).any(|url| {
             url.len() > URL_BYTES || !Url::parse(url).is_ok_and(|parsed| parsed.as_str() == url)
         })

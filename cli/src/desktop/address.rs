@@ -321,7 +321,7 @@ impl AddressBar {
             });
         let status = if let Some(error) = error {
             error
-        } else if browser.pending() {
+        } else if browser.loading() {
             "Carregando…"
         } else if let Some(notice) = &browser.notice {
             notice

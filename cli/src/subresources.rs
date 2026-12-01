@@ -17,11 +17,12 @@ use std::{
 
 pub const MAX_WIRE: u64 = 26 * 1024 * 1024;
 const MAX_CSS: usize = 128 * 1024;
-pub const MAX_SCRIPT: usize = 64 * 1024;
-pub const SCRIPT_BUDGET: usize = 512 * 1024;
+/// Bytes per external script and for all scripts of one document.
+pub const MAX_SCRIPT: usize = 1024 * 1024;
+pub const SCRIPT_BUDGET: usize = 6 * 1024 * 1024;
 /// Compressed bytes per image and for all subresources of one document.
 const MAX_IMAGE: usize = 512 * 1024;
-const BATCH_BUDGET: usize = 6 * 1024 * 1024;
+const BATCH_BUDGET: usize = 12 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub struct RenderInput {
@@ -153,6 +154,38 @@ pub fn fetch(
     (fetched, blocked)
 }
 
+/// Carries out requests from a page's scripts, a few at a time.
+pub fn script_requests(
+    session: &crate::network::Session,
+    origin: &Url,
+    requests: Vec<crate::javascript::NetRequest>,
+    protect: bool,
+) -> (Vec<crate::javascript::NetResponse>, Blocked) {
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new((Vec::new(), Blocked::default()));
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS.min(requests.len()) {
+            scope.spawn(|| {
+                let mut blocked = Blocked::default();
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(request) = requests.get(index) else {
+                        break;
+                    };
+                    let response = session.script_request(origin, request, protect, &mut blocked);
+                    if let Ok(mut results) = results.lock() {
+                        results.0.push(response);
+                    }
+                }
+                if let Ok(mut results) = results.lock() {
+                    results.1.merge(blocked);
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap_or_default()
+}
+
 pub fn fetch_module_graph(
     session: &crate::network::Session,
     renderer: &crate::worker::Renderer,
@@ -262,6 +295,37 @@ pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>, nodes: &[Node]) -> A
         }
     }
     assets
+}
+
+/// Adds an image or stylesheet that a script requested after the page
+/// loaded, under the key the page used, within the page budgets.
+pub fn add(assets: &mut Assets, kind: ResourceKind, key: String, body: Vec<u8>) -> bool {
+    match kind {
+        ResourceKind::Css if body.len() <= MAX_CSS && assets.styles.len() < MAX_RESOURCES * 2 => {
+            match String::from_utf8(body) {
+                Ok(css) => {
+                    assets.styles.insert(key, css);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        ResourceKind::Image if body.len() <= MAX_IMAGE && assets.images.len() < MAX_IMAGES => {
+            if assets.image_keys.contains_key(&key) {
+                return true;
+            }
+            let decoded: usize = assets.images.iter().map(|bitmap| bitmap.rgba.len()).sum();
+            match image(&body, MAX_TOTAL_IMAGE_BYTES.saturating_sub(decoded)) {
+                Some(bitmap) => {
+                    assets.image_keys.insert(key, assets.images.len());
+                    assets.images.push(bitmap);
+                    true
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Largest source image the sandbox decodes, before scaling it down.
