@@ -12,7 +12,7 @@ use assets::MAX_TOTAL_IMAGE_BYTES;
 use assets::{Assets, Bitmap};
 
 use crate::{Node, html_space};
-use css::{Align, Display, Element, Position, Style, Stylesheet, grid};
+use css::{Align, Before, Display, Element, Position, Style, Stylesheet, grid};
 
 pub const MAX_SCRIPT_TIMER_DELAY_MS: u32 = 60_000;
 
@@ -92,6 +92,24 @@ pub struct Page {
     pub javascript_failed: bool,
     pub javascript_bytes: u64,
     pub javascript_timer_ms: Option<u32>,
+    /// Border boxes of laid out elements, keyed by the address of their
+    /// `Node`, for script geometry queries. Filled only when scripting and
+    /// never sent between processes.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub boxes: Vec<(usize, Rect, bool)>,
+    /// Ranges of `commands` that stay in place when the page scrolls:
+    /// `position: fixed` elements, painted over the rest.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fixed: Vec<(usize, usize)>,
+}
+
+/// An element's box while layout runs: the paint commands it produced and,
+/// for blocks, the area it took in the flow.
+struct Recorded {
+    node: usize,
+    start: usize,
+    end: usize,
+    frame: Rect,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -136,8 +154,13 @@ impl Page {
 
     #[cfg(feature = "serde")]
     pub fn validate(&self) -> bool {
-        (0..=MAX_LAYOUT_EXTENT).contains(&self.height)
-            && self.javascript_bytes <= 32 * 1024 * 1024
+        self.fixed.len() <= 256
+            && self
+                .fixed
+                .iter()
+                .all(|&(start, end)| start <= end && end <= self.commands.len())
+            && (0..=MAX_LAYOUT_EXTENT).contains(&self.height)
+            && self.javascript_bytes <= 256 * 1024 * 1024
             && self
                 .javascript_timer_ms
                 .is_none_or(|delay| !self.javascript_failed && delay <= MAX_SCRIPT_TIMER_DELAY_MS)
@@ -287,8 +310,14 @@ pub fn layout_with_assets(
     width: i32,
     measure: impl FnMut(&str, u16, Face) -> i32,
 ) -> Page {
-    let sheet =
+    let mut sheet =
         Stylesheet::from_document(nodes, &assets.styles, &assets.hidden, width.clamp(1, 8192));
+    sheet.keep_fixed = assets.scripting;
+    let viewport_height = if assets.viewport_height > 0 {
+        assets.viewport_height.min(8192)
+    } else {
+        800
+    };
     let mut state = Layout {
         page: Page {
             commands: Vec::new(),
@@ -300,6 +329,8 @@ pub fn layout_with_assets(
             javascript_failed: false,
             javascript_bytes: 0,
             javascript_timer_ms: None,
+            boxes: Vec::new(),
+            fixed: Vec::new(),
         },
         sheet: &sheet,
         image_keys: &assets.image_keys,
@@ -311,10 +342,39 @@ pub fn layout_with_assets(
         containers: Vec::new(),
         viewport: width.clamp(1, 8192),
         absolute_depth: 0,
+        recorded: assets.scripting.then(Vec::new),
+        preceding: None,
+        viewport_height,
     };
     let mut line = Line::new(0, width.clamp(1, 8192));
     state.nodes(nodes, Style::default(), None, &mut line);
     state.finish_line(&mut line);
+    if let Some(recorded) = state.recorded.take() {
+        let fixed = state.page.fixed.clone();
+        state.page.boxes = recorded
+            .into_iter()
+            .map(|item| {
+                let pinned = fixed.iter().any(|&(start, end)| {
+                    item.start >= start && item.end <= end && item.start < item.end
+                });
+                let painted = state.page.commands[item.start..item.end]
+                    .iter()
+                    .map(|command| match command {
+                        Paint::Fill(bounds, _)
+                        | Paint::Text { bounds, .. }
+                        | Paint::Image { bounds, .. }
+                        | Paint::Control { bounds, .. } => *bounds,
+                    })
+                    .reduce(union);
+                let rect = match painted {
+                    Some(painted) if item.frame.height > 0 => union(painted, item.frame),
+                    Some(painted) => painted,
+                    None => item.frame,
+                };
+                (item.node, rect, pinned)
+            })
+            .collect();
+    }
     state.page.height = state.page.commands.iter().fold(state.y, |height, command| {
         let bounds = match command {
             Paint::Fill(bounds, _)
@@ -325,6 +385,24 @@ pub fn layout_with_assets(
         height.max((bounds.y + bounds.height).min(MAX_LAYOUT_EXTENT))
     });
     state.page
+}
+
+/// The nodes before `node` in `nodes`, which contains it.
+fn preceding<'a>(nodes: &'a [Node], node: &Node) -> &'a [Node] {
+    let offset = (std::ptr::from_ref(node) as usize).wrapping_sub(nodes.as_ptr() as usize);
+    let index = offset / std::mem::size_of::<Node>().max(1);
+    &nodes[..index.min(nodes.len())]
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Rect {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
 }
 
 struct Line {
@@ -371,6 +449,11 @@ struct Layout<'a, 'nodes, F> {
     viewport: i32,
     /// Nesting of absolute boxes, bounded so overlays inside overlays stop.
     absolute_depth: usize,
+    /// Element boxes for scripts, when scripting.
+    recorded: Option<Vec<Recorded>>,
+    /// Siblings before a flex or grid item laid out on its own, for `+`/`~`.
+    preceding: Option<&'nodes [Node]>,
+    viewport_height: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -424,14 +507,19 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         mut first_child: bool,
         row_item: bool,
     ) {
-        for node in nodes {
+        for (index, node) in nodes.iter().enumerate() {
             match node {
                 Node::Text(text) => self.text(text, inherited, link, line),
                 Node::Element { name, attrs, .. } => {
+                    let before = match self.preceding.take() {
+                        Some(preceding) if index == 0 => preceding,
+                        _ => &nodes[..index],
+                    };
                     let element = Element {
                         name,
                         attrs,
                         first_child,
+                        before: Before::Nodes(before),
                     };
                     first_child = false;
                     if matches!(
@@ -461,25 +549,77 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         line: &mut Line,
         row_item: bool,
     ) {
+        if self.recorded.is_none() {
+            return self.place(node, element, style, link, line, row_item);
+        }
+        let start = self.page.commands.len();
+        let (top, left, right) = (self.y, line.left, line.right);
+        self.place(node, element, style, link, line, row_item);
+        let block = !matches!(style.display, Display::Inline) || row_item;
+        let frame = Rect {
+            x: left,
+            y: top,
+            width: if block { (right - left).max(0) } else { 0 },
+            height: if block { (self.y - top).max(0) } else { 0 },
+        };
+        let end = self.page.commands.len();
+        if let Some(recorded) = &mut self.recorded
+            && recorded.len() < 1 << 20
+        {
+            recorded.push(Recorded {
+                node: std::ptr::from_ref(node) as usize,
+                start,
+                end,
+                frame,
+            });
+        }
+    }
+
+    fn place(
+        &mut self,
+        node: &'nodes Node,
+        element: Element<'nodes>,
+        style: Style,
+        link: Option<usize>,
+        line: &mut Line,
+        row_item: bool,
+    ) {
+        let translated = style.translate.iter().any(Option::is_some);
+        if style.fixed && self.sheet.keep_fixed {
+            return self.fixed(node, element, style, link, line);
+        }
         match style.position {
             Position::Absolute => self.absolute(node, element, style, link, line),
-            Position::Relative if style.inset.iter().any(Option::is_some) => {
+            Position::Relative | Position::Static
+                if translated
+                    || (style.position == Position::Relative
+                        && style.inset.iter().any(Option::is_some)) =>
+            {
                 let start = self.page.commands.len();
                 self.element(node, element, style, link, line, row_item);
                 let container = self.container();
-                let [top, right, bottom, left] = style.inset;
+                let [top, right, bottom, left] = if style.position == Position::Relative {
+                    style.inset
+                } else {
+                    [None; 4]
+                };
+                let [tx, ty] = style.translate;
                 let dx = match (left, right) {
                     (Some(left), _) => left.resolve(container.width),
                     (None, Some(right)) => -right.resolve(container.width),
                     _ => 0,
-                };
+                } + tx.map_or(0, |value| value.resolve(container.width));
                 let height = container.height.unwrap_or(0);
                 let dy = match (top, bottom) {
                     (Some(top), _) => top.resolve(height),
                     (None, Some(bottom)) => -bottom.resolve(height),
                     _ => 0,
-                };
-                self.shift(start, dx, dy);
+                } + ty.map_or(0, |value| value.resolve(height));
+                if translated && self.off_page(start, dx, dy) {
+                    self.hide(start);
+                } else {
+                    self.shift(start, dx, dy);
+                }
             }
             _ => self.element(node, element, style, link, line, row_item),
         }
@@ -664,11 +804,15 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             width,
             height: 0,
         };
-        let fill = style.background.map(|color| {
-            let index = self.page.commands.len();
-            self.page.commands.push(Paint::Fill(bounds, color));
-            (index, color)
-        });
+        let fill = style
+            .background
+            .filter(|_| !style.translucent)
+            .map(|color| {
+                let index = self.page.commands.len();
+                self.page.commands.push(Paint::Fill(bounds, color));
+                (index, color)
+            });
+        let content = self.page.commands.len();
 
         let content_left = x + pad_left;
         let mut inner = Line::new(content_left, (x + width - pad_right).max(content_left));
@@ -710,6 +854,9 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         bounds.height = self.y - bounds.y;
         if let Some((index, color)) = fill {
             self.page.commands[index] = Paint::Fill(bounds, color);
+        }
+        if style.clip {
+            self.clip(content, bounds, style.height.is_some());
         }
         self.borders(bounds, style);
         self.advance(bottom.unwrap_or(0));
@@ -763,7 +910,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         let mut first_child = true;
         let mut items = Vec::new();
         let available = (line.right - line.left).max(0);
-        for node in nodes {
+        for (index, node) in nodes.iter().enumerate() {
             let (item_style, first) = match node {
                 Node::Text(text) if text.trim_matches(html_space).is_empty() => continue,
                 Node::Element { name, attrs, .. } => {
@@ -771,6 +918,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                         name,
                         attrs,
                         first_child,
+                        before: Before::Nodes(&nodes[..index]),
                     };
                     first_child = false;
                     let item_style = self.sheet.style(element, &self.ancestors, style);
@@ -832,7 +980,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         let fits = i64::from((available - gap * (count - 1)).max(0));
         let total = items.iter().map(|item| i64::from(item.2)).sum::<i64>();
         if style.clip && !style.flex_column && total > fits {
-            self.clipped_row(items, style, link, line, gap);
+            self.clipped_row(nodes, items, style, link, line, gap);
             return;
         }
         let growth = items.iter().map(|item| i64::from(item.3)).sum::<i64>();
@@ -861,6 +1009,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 growth_used += i64::from(grow);
                 Line::new(left, start + offset(basis_used, growth_used))
             };
+            self.preceding = Some(preceding(nodes, node));
             self.items(
                 std::slice::from_ref(node),
                 style,
@@ -869,6 +1018,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 first_child,
                 !style.flex_column,
             );
+            self.preceding = None;
             self.finish_line(&mut item);
             bottom = bottom.max(self.y);
         }
@@ -882,6 +1032,70 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             width: self.viewport,
             height: None,
         })
+    }
+
+    /// Whether every command painted since `start` would leave the page
+    /// sideways when moved, as a drawer translated out of view does.
+    fn off_page(&self, start: usize, dx: i32, dy: i32) -> bool {
+        let commands = &self.page.commands[start..];
+        !commands.is_empty()
+            && commands.iter().all(|command| {
+                let rect = match command {
+                    Paint::Fill(bounds, _)
+                    | Paint::Text { bounds, .. }
+                    | Paint::Image { bounds, .. }
+                    | Paint::Control { bounds, .. } => bounds,
+                };
+                rect.x + dx + rect.width <= 0
+                    || rect.x + dx >= self.viewport
+                    || rect.y + dy + rect.height <= 0
+            })
+    }
+
+    /// `overflow: hidden`: what was painted since `start` entirely outside
+    /// the box is left out, such as the other panels of a sliding menu.
+    /// Below the box counts only when its height is fixed.
+    fn clip(&mut self, start: usize, bounds: Rect, fixed_height: bool) {
+        let (left, right) = (bounds.x, bounds.x + bounds.width);
+        let bottom = bounds.y + bounds.height;
+        for command in &mut self.page.commands[start..] {
+            let rect = match command {
+                Paint::Fill(rect, _)
+                | Paint::Text { bounds: rect, .. }
+                | Paint::Image { bounds: rect, .. }
+                | Paint::Control { bounds: rect, .. } => *rect,
+            };
+            if rect.width > 0
+                && (rect.x >= right
+                    || rect.x + rect.width <= left
+                    || (fixed_height && rect.y >= bottom))
+            {
+                *command = Paint::Fill(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    },
+                    Color(0, 0, 0),
+                );
+            }
+        }
+    }
+
+    /// Removes what was painted since `start`, keeping command indices.
+    fn hide(&mut self, start: usize) {
+        for command in &mut self.page.commands[start..] {
+            *command = Paint::Fill(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                Color(0, 0, 0),
+            );
+        }
     }
 
     /// Moves the commands painted since `start`, unless that would push one
@@ -911,6 +1125,41 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 rect.x += dx;
                 rect.y += dy;
             }
+        }
+    }
+
+    /// `position: fixed`, with scripts: placed against the viewport like an
+    /// absolute box, and kept in place and on top while the page scrolls.
+    fn fixed(
+        &mut self,
+        node: &'nodes Node,
+        element: Element<'nodes>,
+        mut style: Style,
+        link: Option<usize>,
+        line: &Line,
+    ) {
+        if style.inset[0].is_none() && style.inset[2].is_none() {
+            style.inset[0] = Some(css::Width::Pixels(0));
+        }
+        style.position = Position::Absolute;
+        style.fixed = false;
+        let start = self.page.commands.len();
+        let containers = std::mem::replace(
+            &mut self.containers,
+            vec![Container {
+                x: 0,
+                y: 0,
+                width: self.viewport,
+                height: Some(self.viewport_height),
+            }],
+        );
+        let y = self.y;
+        self.absolute(node, element, style, link, line);
+        self.y = y;
+        self.containers = containers;
+        let end = self.page.commands.len();
+        if end > start && self.page.fixed.len() < 256 {
+            self.page.fixed.push((start, end));
         }
     }
 
@@ -946,6 +1195,13 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             self.flex_basis(node, style, container.width)
                 .min(container.width)
         };
+        // Both `top` and `bottom` stretch the box to the container's height.
+        if style.height.is_none()
+            && let (Some(top), Some(bottom), Some(height)) = (top, bottom, container.height)
+        {
+            style.height = Some((height - top.resolve(height) - bottom.resolve(height)).max(0));
+            style.border_box = true;
+        }
         let squeezed = width <= 1 || style.height.is_some_and(|height| height <= 1);
         let x = match (left, right) {
             (Some(left), _) => container.x + left.resolve(container.width),
@@ -958,6 +1214,11 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             (Some(top), _) => container.y + top.resolve(height),
             _ => self.y,
         };
+        // Off-canvas drawers sit beside the page and slide in with a transform.
+        let [tx, ty] = style.translate;
+        let x = x + tx.map_or(0, |value| value.resolve(width));
+        let y = y + ty.map_or(0, |value| value.resolve(height));
+        style.translate = [None; 2];
         if squeezed || x < 0 || y < 0 || x >= self.viewport || width > 8192 {
             return;
         }
@@ -1016,7 +1277,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         let mut items = Vec::new();
         let mut taken: Vec<Vec<bool>> = Vec::new();
         let mut cursor = (0usize, 0usize);
-        for node in nodes {
+        for (index, node) in nodes.iter().enumerate() {
             if items.len() == MAX_ITEMS {
                 break;
             }
@@ -1027,6 +1288,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                         name,
                         attrs,
                         first_child,
+                        before: Before::Nodes(&nodes[..index]),
                     };
                     first_child = false;
                     if matches!(
@@ -1156,6 +1418,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 let right = lefts[column + column_span - 1] + widths[column + column_span - 1];
                 self.y = row_top;
                 let mut cell = Line::new(left, right.max(left));
+                self.preceding = Some(preceding(nodes, node));
                 self.items(
                     std::slice::from_ref(node),
                     style,
@@ -1164,6 +1427,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                     first,
                     true,
                 );
+                self.preceding = None;
                 self.finish_line(&mut cell);
                 let end = row + row_span - 1;
                 row_end[end] = row_end[end].max(self.y);
@@ -1178,6 +1442,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
     /// carousels leave them, take the whole row, so the first one shows.
     fn clipped_row(
         &mut self,
+        nodes: &'nodes [Node],
         items: Vec<(&'nodes Node, bool, i32, i32, bool)>,
         style: Style,
         link: Option<usize>,
@@ -1194,6 +1459,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             let width = if sized { basis } else { line.right - left };
             self.y = top;
             let mut item = Line::new(left, (left + width).min(line.right));
+            self.preceding = Some(preceding(nodes, node));
             self.items(
                 std::slice::from_ref(node),
                 style,
@@ -1202,6 +1468,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 first,
                 true,
             );
+            self.preceding = None;
             self.finish_line(&mut item);
             bottom = bottom.max(self.y);
             left += width + gap;
@@ -1385,6 +1652,9 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
     }
 
     fn text(&mut self, mut text: &str, style: Style, link: Option<usize>, line: &mut Line) {
+        if style.hide_text {
+            return;
+        }
         while !text.is_empty() {
             let trimmed = text.trim_start_matches(html_space);
             line.pending_space |= trimmed.len() != text.len();
@@ -1576,6 +1846,47 @@ mod tests {
                 .all(|text| text.0 != "oculto" && text.0 != "leitor")
         );
         assert!(page.validate());
+    }
+
+    #[test]
+    fn sibling_combinators_and_fixed_drawers_follow_script_classes() {
+        let html = |opened: &str| {
+            format!(
+                "<style>#cortina.aberta + #gaveta {{ transform: translateX(0) }}
+                 #gaveta {{ position: fixed; top: 0; left: 0; width: 200px; transform: translateX(-200px) }}
+                 p ~ .depois {{ color: rgb(200, 0, 0) }}</style>
+                 <div id=cortina class='{opened}'></div><nav id=gaveta>Seções</nav>
+                 <p>a</p><span>b</span><span class=depois>c</span>"
+            )
+        };
+        let render = |html: &str| {
+            let assets = Assets {
+                scripting: true,
+                viewport_height: 600,
+                ..Assets::default()
+            };
+            layout_with_assets(&crate::parse(html).unwrap(), assets, 800, |word, _, _| {
+                word.len() as i32 * 8
+            })
+        };
+        let text = |page: &Page, word: &str| {
+            page.commands
+                .iter()
+                .position(|command| matches!(command, Paint::Text { value, .. } if value == word))
+        };
+        let closed = render(&html(""));
+        assert!(text(&closed, "Seções").is_none());
+        let open = render(&html("aberta"));
+        let index = text(&open, "Seções").expect("drawer shown");
+        assert!(
+            open.fixed
+                .iter()
+                .any(|&(start, end)| (start..end).contains(&index))
+        );
+        assert!(open.commands.iter().any(|command| matches!(command,
+            Paint::Text { value, color, .. } if value == "c" && *color == Color(200, 0, 0))));
+        assert!(open.commands.iter().any(|command| matches!(command,
+            Paint::Text { value, color, .. } if value == "b" && *color != Color(200, 0, 0))));
     }
 
     #[test]

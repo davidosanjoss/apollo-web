@@ -20,7 +20,7 @@ pub enum ResourceKind {
     Script,
 }
 
-#[derive(Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Resource {
     pub kind: ResourceKind,
@@ -67,6 +67,8 @@ impl Bitmap {
 #[derive(Clone, Default)]
 pub struct Assets {
     pub scripting: bool,
+    /// Height of the window, for `position: fixed`; zero when unknown.
+    pub viewport_height: i32,
     /// Element-hiding selectors from the shield's cosmetic filters.
     pub hidden: Vec<String>,
     pub styles: HashMap<String, String>,
@@ -233,7 +235,12 @@ pub fn script_type(attrs: &[(String, String)]) -> Option<bool> {
         .trim()
         .to_ascii_lowercase();
     match kind.as_str() {
-        "" | "text/javascript" | "application/javascript" => Some(false),
+        ""
+        | "text/javascript"
+        | "application/javascript"
+        | "text/ecmascript"
+        | "application/ecmascript"
+        | "application/x-javascript" => Some(false),
         "module" => Some(true),
         _ => None,
     }

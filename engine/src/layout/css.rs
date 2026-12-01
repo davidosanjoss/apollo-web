@@ -5,12 +5,12 @@ use std::collections::HashMap;
 pub(super) mod grid;
 pub(super) mod selector;
 use grid::{Areas, Placement, Tracks};
-pub(super) use selector::Element;
+pub(super) use selector::{Before, Element};
 use selector::{Key, Selector};
 
 /// Selectors kept after parsing; large news portals ship a few thousand.
 const MAX_RULES: usize = 8192;
-const PROPERTY_COUNT: usize = 49;
+const PROPERTY_COUNT: usize = 52;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -140,6 +140,14 @@ pub(super) struct Style {
     pub(super) clip: bool,
     pub(super) italic: bool,
     pub(super) family: Family,
+    /// `transform` translations, applied like a relative offset.
+    pub(super) translate: [Option<Width>; 2],
+    /// `text-indent` far to the left, the usual way to hide a label while
+    /// keeping it for screen readers. Inherited, like `text-indent`.
+    pub(super) hide_text: bool,
+    /// Partial `opacity`. Without compositing, a translucent element's own
+    /// background is left out, so dimming curtains do not black out the page.
+    pub(super) translucent: bool,
 }
 
 impl Style {
@@ -189,6 +197,9 @@ impl Default for Style {
             clip: false,
             italic: false,
             family: Family::Sans,
+            translate: [None; 2],
+            hide_text: false,
+            translucent: false,
         }
     }
 }
@@ -229,6 +240,9 @@ enum Property {
     Clip(bool),
     Italic(bool),
     Family(Family),
+    Translate([Option<Width>; 2]),
+    HideText(bool),
+    Translucent(bool),
 }
 
 impl Property {
@@ -268,6 +282,9 @@ impl Property {
             Self::Clip(_) => 46,
             Self::Italic(_) => 47,
             Self::Family(_) => 48,
+            Self::Translate(_) => 49,
+            Self::HideText(_) => 50,
+            Self::Translucent(_) => 51,
         }
     }
 
@@ -307,6 +324,9 @@ impl Property {
             Self::Clip(value) => style.clip = value,
             Self::Italic(value) => style.italic = value,
             Self::Family(value) => style.family = value,
+            Self::Translate(value) => style.translate = value,
+            Self::HideText(value) => style.hide_text = value,
+            Self::Translucent(value) => style.translucent = value,
         }
     }
 }
@@ -332,6 +352,9 @@ pub(super) struct Stylesheet {
     universal: Vec<u32>,
     /// Cosmetic filters: matching elements are removed, overriding the page.
     hidden: Vec<Selector>,
+    /// With scripts, fixed elements are laid out against the viewport.
+    /// Without them, fixed overlays never open, so they are removed.
+    pub(super) keep_fixed: bool,
 }
 
 /// Raw rules in source order, before custom properties are substituted.
@@ -413,6 +436,7 @@ impl Stylesheet {
             line_height: inherited.line_height,
             italic: inherited.italic,
             family: inherited.family,
+            hide_text: inherited.hide_text,
             ..Style::default()
         };
         if is_block(name) || matches!(name, "html" | "body" | "pre" | "nav" | "aside") {
@@ -472,7 +496,7 @@ impl Stylesheet {
         }
         if style.invisible
             || style.transparent
-            || style.fixed
+            || (style.fixed && !self.keep_fixed)
             || self
                 .hidden
                 .iter()
@@ -783,13 +807,23 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
             _ => return None,
         }),
         "color" => Property::Color(color(value)?),
+        "transform" | "-webkit-transform" => Property::Translate(translate(value, viewport)?),
+        "text-indent" => {
+            Property::HideText(length(value, viewport, 16).is_some_and(|indent| indent <= -999))
+        }
         "visibility" => Property::Invisible(matches!(value, "hidden" | "collapse")),
-        "opacity" => Property::Transparent(
-            match value.strip_suffix('%') {
+        "opacity" => {
+            let opacity = match value.strip_suffix('%') {
                 Some(percent) => percent.parse::<f32>().ok()? / 100.0,
                 None => value.parse::<f32>().ok()?,
-            } < 0.05,
-        ),
+            };
+            return Some([
+                Some(Property::Transparent(opacity < 0.05)),
+                Some(Property::Translucent(opacity < 0.95)),
+                None,
+                None,
+            ]);
+        }
         "position" => {
             return Some([
                 Some(Property::Fixed(value == "fixed")),
@@ -1049,6 +1083,38 @@ fn inset(value: &str, viewport: i32) -> Option<Option<Width>> {
     length(value, viewport, 16).map(|pixels| Some(Width::Pixels(pixels)))
 }
 
+/// The first `translate` function of a `transform`, which carousels and
+/// sliding menus set from scripts. Other transforms are ignored.
+fn translate(value: &str, viewport: i32) -> Option<[Option<Width>; 2]> {
+    if value == "none" {
+        return Some([None, None]);
+    }
+    let lower = value.to_ascii_lowercase();
+    let start = lower.find("translate")?;
+    let rest = &lower[start + "translate".len()..];
+    let open = rest.find('(')?;
+    let kind = &rest[..open];
+    let close = rest.find(')')?;
+    let arguments: Vec<&str> = rest[open + 1..close]
+        .split(',')
+        .map(|part| part.trim_matches(html_space))
+        .collect();
+    let amount = |value: &str| {
+        if value == "0" {
+            Some(None)
+        } else {
+            inset(value, viewport)
+        }
+    };
+    match (kind, arguments.as_slice()) {
+        ("x", [x]) => Some([amount(x)?, None]),
+        ("y", [y]) => Some([None, amount(y)?]),
+        ("", [x]) => Some([amount(x)?, None]),
+        ("" | "3d", [x, y, ..]) => Some([amount(x)?, amount(y)?]),
+        _ => None,
+    }
+}
+
 fn growth(value: &str) -> Option<i32> {
     let value: f32 = value.parse().ok()?;
     (0.0..=64.0).contains(&value).then(|| value.ceil() as i32)
@@ -1282,6 +1348,7 @@ mod tests {
             name,
             attrs: &attrs,
             first_child: false,
+            before: Before::Unknown,
         };
         sheet.style(element, &[], Style::default())
     }
@@ -1344,6 +1411,7 @@ mod tests {
             name: "em",
             attrs: &[],
             first_child: false,
+            before: Before::Unknown,
         };
         assert!(sheet.style(em, &[], Style::default()).italic);
     }
@@ -1362,6 +1430,7 @@ mod tests {
             name: "div",
             attrs: &attrs,
             first_child: false,
+            before: Before::Unknown,
         };
         assert!(sheet.style(curtain, &[], Style::default()).display == Display::None);
     }
@@ -1389,6 +1458,7 @@ mod tests {
             name: "span",
             attrs: &attrs,
             first_child: true,
+            before: Before::Unknown,
         };
         assert_eq!(sheet.style(child, &[], plain).underline, Some(false));
     }

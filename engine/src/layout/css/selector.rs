@@ -8,6 +8,49 @@ pub(in crate::layout) struct Element<'a> {
     pub name: &'a str,
     pub attrs: &'a [(String, String)],
     pub first_child: bool,
+    /// What precedes the element among its siblings, for `+` and `~`.
+    pub before: Before<'a>,
+}
+
+/// The siblings before an element: the nodes of a parsed document, or the
+/// elements of a script DOM level.
+#[derive(Clone, Copy, Default)]
+pub(in crate::layout) enum Before<'a> {
+    #[default]
+    Unknown,
+    Nodes(&'a [crate::Node]),
+    Links(&'a [super::super::query::Link<'a>]),
+}
+
+impl<'a> Element<'a> {
+    /// The element siblings before this one, nearest first.
+    fn previous(self) -> impl Iterator<Item = Element<'a>> {
+        let (nodes, links): (&[crate::Node], &[super::super::query::Link<'a>]) = match self.before {
+            Before::Unknown => (&[], &[]),
+            Before::Nodes(nodes) => (nodes, &[]),
+            Before::Links(links) => (&[], links),
+        };
+        let from_nodes = (0..nodes.len())
+            .rev()
+            .filter_map(move |index| match &nodes[index] {
+                crate::Node::Element { name, attrs, .. } => Some(Element {
+                    name,
+                    attrs,
+                    first_child: !nodes[..index]
+                        .iter()
+                        .any(|node| matches!(node, crate::Node::Element { .. })),
+                    before: Before::Nodes(&nodes[..index]),
+                }),
+                crate::Node::Text(_) => None,
+            });
+        let from_links = (0..links.len()).rev().map(move |index| Element {
+            name: links[index].name,
+            attrs: links[index].attrs,
+            first_child: index == 0,
+            before: Before::Links(&links[..index]),
+        });
+        from_nodes.chain(from_links)
+    }
 }
 
 pub(in crate::layout) struct Selector {
@@ -22,10 +65,14 @@ pub(super) enum Key<'a> {
     Any,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Combinator {
     Child,
     Descendant,
+    /// `+`: the element right before.
+    Adjacent,
+    /// `~`: any element before.
+    Sibling,
 }
 
 #[derive(Default)]
@@ -33,7 +80,120 @@ struct Compound {
     tag: Option<String>,
     ids: Vec<String>,
     classes: Vec<String>,
+    attributes: Vec<Attribute>,
     first_child_count: usize,
+}
+
+/// `[name]`, `[name=value]` and the prefix, suffix, substring, word and
+/// language-dash forms. Values compare case-sensitively unless `i` is given.
+struct Attribute {
+    name: String,
+    test: Option<(Operator, String, bool)>,
+}
+
+#[derive(Clone, Copy)]
+enum Operator {
+    Equals,
+    Prefix,
+    Suffix,
+    Contains,
+    Word,
+    Dash,
+}
+
+impl Attribute {
+    fn parse(source: &str) -> Option<(Self, &str)> {
+        let end = source.find(']')?;
+        let (inside, rest) = (&source[..end], &source[end + 1..]);
+        let inside = inside.trim_matches(html_space);
+        let split = inside.find(['=', '~', '|', '^', '$', '*']);
+        let Some(split) = split else {
+            let (name, tail) = identifier(inside)?;
+            return tail.is_empty().then(|| {
+                (
+                    Self {
+                        name: name.to_ascii_lowercase(),
+                        test: None,
+                    },
+                    rest,
+                )
+            });
+        };
+        let name = inside[..split].trim_matches(html_space);
+        let (name_part, tail) = identifier(name)?;
+        if !tail.is_empty() {
+            return None;
+        }
+        let after = &inside[split..];
+        let (operator, value) = match after.as_bytes() {
+            [b'=', ..] => (Operator::Equals, &after[1..]),
+            [b'^', b'=', ..] => (Operator::Prefix, &after[2..]),
+            [b'$', b'=', ..] => (Operator::Suffix, &after[2..]),
+            [b'*', b'=', ..] => (Operator::Contains, &after[2..]),
+            [b'~', b'=', ..] => (Operator::Word, &after[2..]),
+            [b'|', b'=', ..] => (Operator::Dash, &after[2..]),
+            _ => return None,
+        };
+        let mut value = value.trim_matches(html_space);
+        let mut insensitive = false;
+        if let Some(stripped) = value
+            .strip_suffix(" i")
+            .or_else(|| value.strip_suffix(" I"))
+        {
+            insensitive = true;
+            value = stripped.trim_end_matches(html_space);
+        }
+        let value = if let Some(quoted) = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|value| value.strip_suffix('\''))
+            }) {
+            quoted
+        } else {
+            let (plain, tail) = identifier(value)?;
+            if !tail.is_empty() {
+                return None;
+            }
+            plain
+        };
+        Some((
+            Self {
+                name: name_part.to_ascii_lowercase(),
+                test: Some((operator, value.to_owned(), insensitive)),
+            },
+            rest,
+        ))
+    }
+
+    fn matches(&self, attrs: &[(String, String)]) -> bool {
+        let Some(actual) = attr(attrs, &self.name) else {
+            return false;
+        };
+        let Some((operator, expected, insensitive)) = &self.test else {
+            return true;
+        };
+        let (actual, expected) = if *insensitive {
+            (actual.to_lowercase(), expected.to_lowercase())
+        } else {
+            (actual.to_owned(), expected.clone())
+        };
+        match operator {
+            Operator::Equals => actual == expected,
+            Operator::Prefix => !expected.is_empty() && actual.starts_with(&expected),
+            Operator::Suffix => !expected.is_empty() && actual.ends_with(&expected),
+            Operator::Contains => !expected.is_empty() && actual.contains(&expected),
+            Operator::Word => actual.split(html_space).any(|word| word == expected),
+            Operator::Dash => {
+                actual == expected
+                    || actual
+                        .strip_prefix(&expected)
+                        .is_some_and(|rest| rest.starts_with('-'))
+            }
+        }
+    }
 }
 
 impl Selector {
@@ -51,6 +211,10 @@ impl Selector {
             let after_space = source.trim_start_matches(html_space);
             let (combinator, next) = if let Some(next) = after_space.strip_prefix('>') {
                 (Combinator::Child, next.trim_start_matches(html_space))
+            } else if let Some(next) = after_space.strip_prefix('+') {
+                (Combinator::Adjacent, next.trim_start_matches(html_space))
+            } else if let Some(next) = after_space.strip_prefix('~') {
+                (Combinator::Sibling, next.trim_start_matches(html_space))
             } else if after_space.len() != source.len() {
                 (Combinator::Descendant, after_space)
             } else {
@@ -86,7 +250,10 @@ impl Selector {
             .fold((0, 0, 0), |(ids, classes, tags), compound| {
                 (
                     ids + compound.ids.len(),
-                    classes + compound.classes.len() + compound.first_child_count,
+                    classes
+                        + compound.classes.len()
+                        + compound.attributes.len()
+                        + compound.first_child_count,
                     tags + usize::from(compound.tag.is_some()),
                 )
             })
@@ -97,6 +264,13 @@ impl Selector {
         current: Element<'_>,
         ancestors: &[Element<'_>],
     ) -> bool {
+        if self
+            .rest
+            .iter()
+            .any(|(combinator, _)| matches!(combinator, Combinator::Adjacent | Combinator::Sibling))
+        {
+            return self.backtrack(self.rest.len(), current, ancestors);
+        }
         let Some((_, target)) = self.rest.last() else {
             return self.first.matches(current);
         };
@@ -115,6 +289,8 @@ impl Selector {
                 let preceding = match combinator {
                     Combinator::Child => parent[index],
                     Combinator::Descendant => above[index],
+                    // Selectors with siblings take the backtracking path.
+                    Combinator::Adjacent | Combinator::Sibling => false,
                 };
                 here[index + 1] = preceding && compound.matches(element);
             }
@@ -124,6 +300,39 @@ impl Selector {
             parent = here;
         }
         parent[self.rest.len()]
+    }
+}
+
+impl Selector {
+    /// Matches compound `index` against `element`, then the compounds left
+    /// of it through each combinator. Used when siblings are involved.
+    fn backtrack(&self, index: usize, element: Element<'_>, ancestors: &[Element<'_>]) -> bool {
+        let compound = match index {
+            0 => &self.first,
+            _ => &self.rest[index - 1].1,
+        };
+        if !compound.matches(element) {
+            return false;
+        }
+        let Some(combinator) = index.checked_sub(1).map(|left| self.rest[left].0) else {
+            return true;
+        };
+        match combinator {
+            Combinator::Child => ancestors
+                .split_last()
+                .is_some_and(|(parent, above)| self.backtrack(index - 1, *parent, above)),
+            Combinator::Descendant => (0..ancestors.len())
+                .rev()
+                .any(|depth| self.backtrack(index - 1, ancestors[depth], &ancestors[..depth])),
+            Combinator::Adjacent => element
+                .previous()
+                .next()
+                .is_some_and(|previous| self.backtrack(index - 1, previous, ancestors)),
+            Combinator::Sibling => element
+                .previous()
+                .take(256)
+                .any(|previous| self.backtrack(index - 1, previous, ancestors)),
+        }
     }
 }
 
@@ -137,7 +346,16 @@ impl Compound {
             compound.tag = Some(tag.to_ascii_lowercase());
             remaining = rest;
         }
-        while let Some(prefix @ ('.' | '#' | ':')) = remaining.chars().next() {
+        while let Some(prefix @ ('.' | '#' | ':' | '[')) = remaining.chars().next() {
+            if prefix == '[' {
+                if compound.attributes.len() == MAX_COMPONENTS {
+                    return None;
+                }
+                let (attribute, rest) = Attribute::parse(&remaining[1..])?;
+                compound.attributes.push(attribute);
+                remaining = rest;
+                continue;
+            }
             let (name, rest) = identifier(&remaining[1..])?;
             match prefix {
                 '.' => compound.classes.push(name.to_owned()),
@@ -161,6 +379,10 @@ impl Compound {
                 attr(element.attrs, "class")
                     .is_some_and(|value| value.split(html_space).any(|part| part == class))
             })
+            && self
+                .attributes
+                .iter()
+                .all(|attribute| attribute.matches(element.attrs))
     }
 }
 
