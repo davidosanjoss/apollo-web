@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     io::{Cursor, Read},
-    sync::{Condvar, Mutex},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -59,7 +62,7 @@ pub struct Fetched {
 }
 
 /// Concurrent connections for one document's subresources.
-const WORKERS: usize = 6;
+const WORKERS: usize = 16;
 
 /// Fetches the references a document declared, a few at a time, under one
 /// shared deadline and byte budget. With `protect`, the shield skips ads and
@@ -270,11 +273,14 @@ pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>, nodes: &[Node]) -> A
     // cheap to draw, and would otherwise lose the budget to photos further
     // down. They get at most a quarter of it, at twice their CSS size so
     // icons stay sharp when a stylesheet enlarges them.
-    for inline in svg::collect(nodes) {
-        if assets.images.len() >= MAX_IMAGES {
-            break;
-        }
-        if let Some((bitmap, ..)) = vector(inline.markup.as_bytes(), 2.0)
+    // Images decode on a few threads; the budgets then apply in document
+    // order, so the result matches decoding them one by one.
+    let inline: Vec<_> = svg::collect(nodes).into_iter().take(MAX_IMAGES).collect();
+    let vectors = in_parallel(&inline, |inline| {
+        vector(inline.markup.as_bytes(), 2.0).map(|(bitmap, ..)| bitmap)
+    });
+    for (inline, bitmap) in inline.into_iter().zip(vectors) {
+        if let Some(bitmap) = bitmap
             && decoded + bitmap.rgba.len() <= MAX_TOTAL_IMAGE_BYTES / 4
         {
             decoded += bitmap.rgba.len();
@@ -282,15 +288,24 @@ pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>, nodes: &[Node]) -> A
             assets.images.push(bitmap);
         }
     }
-    for item in resources.into_iter().take(MAX_RESOURCES) {
+    let resources: Vec<Fetched> = resources.into_iter().take(MAX_RESOURCES).collect();
+    let bitmaps = in_parallel(&resources, |item| {
+        (item.resource.kind == ResourceKind::Image && item.body.len() <= MAX_IMAGE)
+            .then(|| image(&item.body, MAX_TOTAL_IMAGE_BYTES))
+            .flatten()
+    });
+    for (item, bitmap) in resources.into_iter().zip(bitmaps) {
         match item.resource.kind {
             ResourceKind::Css if item.body.len() <= MAX_CSS => {
                 if let Ok(css) = String::from_utf8(item.body) {
                     assets.styles.insert(item.resource.href, css);
                 }
             }
-            ResourceKind::Image if item.body.len() <= MAX_IMAGE => {
-                if let Some(bitmap) = image(&item.body, MAX_TOTAL_IMAGE_BYTES - decoded) {
+            ResourceKind::Image => {
+                if let Some(bitmap) = bitmap
+                    && decoded + bitmap.rgba.len() <= MAX_TOTAL_IMAGE_BYTES
+                    && assets.images.len() < MAX_IMAGES
+                {
                     decoded += bitmap.rgba.len();
                     assets
                         .image_keys
@@ -303,6 +318,44 @@ pub fn decode(resources: Vec<Fetched>, hidden: Vec<String>, nodes: &[Node]) -> A
     }
     css_images(&mut assets, nodes);
     assets
+}
+
+/// Threads that decode images at once. Each may hold a full source image
+/// (up to 32 MB) while it scales it down, so the count stays small.
+const DECODE_THREADS: usize = 4;
+
+/// Maps `items` on up to `DECODE_THREADS` threads, keeping their order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(DECODE_THREADS)
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(&work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else { break };
+                    let result = work(item);
+                    if let Ok(mut results) = results.lock() {
+                        results.push((index, result));
+                    }
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap_or_default();
+    if results.len() != items.len() {
+        // A thread failed: do the work here rather than lose items.
+        return items.iter().map(&work).collect();
+    }
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Decodes the `data:` images that stylesheets name in `background-image`

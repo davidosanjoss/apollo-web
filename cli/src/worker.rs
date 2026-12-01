@@ -235,6 +235,11 @@ impl Renderer {
                 "--cap-drop",
                 "ALL",
                 "--clearenv",
+                // Decoder threads share malloc arenas: each new arena reserves
+                // 64 MB of address space, which counts against `--as`.
+                "--setenv",
+                "MALLOC_ARENA_MAX",
+                "2",
                 "--ro-bind",
                 "/usr/lib",
                 "/usr/lib",
