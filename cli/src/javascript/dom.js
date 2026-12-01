@@ -3282,8 +3282,18 @@
                 return pieces.map((segment) => { const item = { segment, index, input: value, isWordLike: /\w/.test(segment) }; index += segment.length; return item; });
             }
         }
+        // These three may be called without `new`, like the built-ins.
+        const callable = (Class) => {
+            const constructor = function (...args) { return new Class(...args); };
+            Object.defineProperty(constructor, "name", { value: Class.name });
+            constructor.prototype = Class.prototype;
+            Object.defineProperty(Class.prototype, "constructor", { value: constructor, configurable: true, writable: true });
+            constructor.supportedLocalesOf = Class.supportedLocalesOf;
+            return constructor;
+        };
         return {
-            NumberFormat, DateTimeFormat, PluralRules, Collator, RelativeTimeFormat, ListFormat, Locale, DisplayNames, Segmenter,
+            NumberFormat: callable(NumberFormat), DateTimeFormat: callable(DateTimeFormat), Collator: callable(Collator),
+            PluralRules, RelativeTimeFormat, ListFormat, Locale, DisplayNames, Segmenter,
             getCanonicalLocales: (locales) => [].concat(locales ?? []).map((tag) => new Locale(tag).baseName),
             supportedValuesOf: () => [],
         };

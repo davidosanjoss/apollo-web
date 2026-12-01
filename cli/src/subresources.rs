@@ -242,7 +242,7 @@ pub fn fetch_module_graph(
         .iter()
         .filter(|item| item.resource.kind == ResourceKind::Script)
     {
-        if let Ok(url) = session.mode().resolve(base, &item.resource.href) {
+        if let Ok(url) = session.mode().subresource(base, &item.resource.href) {
             seen.insert(url.to_string());
         }
         budget = budget.saturating_sub(item.body.len());
@@ -259,7 +259,7 @@ pub fn fetch_module_graph(
             if seen.len() == MAX_RESOURCES || budget == 0 || Instant::now() >= deadline {
                 break;
             }
-            let Ok(url) = session.mode().resolve(base, &href) else {
+            let Ok(url) = session.mode().subresource(base, &href) else {
                 continue;
             };
             let href = url.to_string();

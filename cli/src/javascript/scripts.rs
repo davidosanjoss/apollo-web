@@ -196,7 +196,7 @@ impl Scripts {
     pub fn install(&self, runtime: &Runtime, missing: Option<Rc<RefCell<BTreeSet<String>>>>) {
         if let Some(base) = &self.base {
             runtime.set_loader(
-                SameOrigin(base.clone()),
+                PageModules(base.clone()),
                 MemoryLoader {
                     sources: self.sources.clone(),
                     missing,
@@ -242,9 +242,20 @@ fn resolve(base: &Url, href: &str) -> Option<Url> {
     matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
-struct SameOrigin(Url);
+/// `import.meta.url`: the module's address, or the page's for inline
+/// modules, which webpack bundles use to locate their assets.
+pub(super) fn set_import_meta<T>(module: &Module<'_, T>, name: &str) {
+    let url = name
+        .split_once("#apollo-inline-")
+        .map_or(name, |(page, _)| page);
+    if let Ok(meta) = module.meta() {
+        let _ = meta.set("url", url);
+    }
+}
 
-impl Resolver for SameOrigin {
+struct PageModules(Url);
+
+impl Resolver for PageModules {
     fn resolve<'js>(
         &mut self,
         _: &Ctx<'js>,
@@ -261,10 +272,10 @@ impl Resolver for SameOrigin {
         {
             return Err(Error::new_resolving(base, name));
         }
+        // Any HTTP(S) address: the loader only has the sources the browser
+        // process fetched, under its subresource rules and the shield.
         let context = Url::parse(base).unwrap_or_else(|_| self.0.clone());
-        let url = resolve(&context, name)
-            .filter(|url| url.origin() == self.0.origin())
-            .ok_or_else(|| Error::new_resolving(base, name))?;
+        let url = resolve(&context, name).ok_or_else(|| Error::new_resolving(base, name))?;
         Ok(url.to_string())
     }
 }
@@ -282,7 +293,9 @@ impl Loader for MemoryLoader {
         _: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js>> {
         if let Some(source) = self.sources.get(name) {
-            Module::declare(ctx.clone(), name, source.as_str())
+            let module = Module::declare(ctx.clone(), name, source.as_str())?;
+            set_import_meta(&module, name);
+            Ok(module)
         } else {
             if let Some(missing) = &self.missing {
                 let mut missing = missing.borrow_mut();

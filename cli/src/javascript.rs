@@ -866,7 +866,12 @@ impl DocumentScripts {
             let result = session.context.with(|ctx| {
                 let promise = match module {
                     scripts::ModuleRoot::Inline(name, source) => {
-                        Module::evaluate(ctx.clone(), name.as_str(), source.as_str())
+                        Module::declare(ctx.clone(), name.as_str(), source.as_str()).and_then(
+                            |module| {
+                                scripts::set_import_meta(&module, name);
+                                module.eval().map(|(_, promise)| promise)
+                            },
+                        )
                     }
                     scripts::ModuleRoot::External(name) => Module::import(&ctx, name.as_str()),
                 };

@@ -430,12 +430,17 @@ fn loads_module_graph_from_approved_sources() {
 }
 
 #[test]
-fn module_planner_rejects_cross_origin_imports() {
+fn module_planner_lists_imports_and_never_runs_unfetched_ones() {
     let mut input = crate::subresources::RenderInput::new(
         r#"<script type=module>import "http://127.0.0.1:8888/blocked.js"; document.body.textContent = "x";</script><p>y</p>"#.into(),
     );
     input.script_base = Some("http://127.0.0.1:7878/index.html".into());
-    assert!(missing_modules(&input).unwrap().is_empty());
+    // The browser process decides what to fetch (here, loopback mode keeps
+    // the page origin); a module it did not deliver fails to load.
+    assert_eq!(
+        missing_modules(&input).unwrap(),
+        ["http://127.0.0.1:8888/blocked.js"]
+    );
     let mut nodes = parse(&input.html).unwrap();
     let session = DocumentScripts::start(
         &mut nodes,
@@ -809,6 +814,7 @@ fn intl_formats_numbers_dates_and_plurals_in_portuguese_and_english() {
                 new Intl.ListFormat("en").format(["a", "b", "c"]),
                 ["é", "e", "f"].sort(new Intl.Collator("pt").compare).join(""),
                 (1234.5).toLocaleString("en-US"),
+                Intl.DateTimeFormat("en-US", utc) instanceof Intl.DateTimeFormat,
             ].join(" | ");
         </script>
     "#,
@@ -817,7 +823,7 @@ fn intl_formats_numbers_dates_and_plurals_in_portuguese_and_english() {
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(
         render_text(&nodes),
-        "1.234.567,891 | $1,234.50 | -R$\u{a0}9,90 | 26% | 15K | 27 de novembro de 2026 | Nov 27, 2026 | 27/11/2026 | 3:05 PM | one/two | há 3 dias | a, b, and c | eéf | 1,234.5"
+        "1.234.567,891 | $1,234.50 | -R$\u{a0}9,90 | 26% | 15K | 27 de novembro de 2026 | Nov 27, 2026 | 27/11/2026 | 3:05 PM | one/two | há 3 dias | a, b, and c | eéf | 1,234.5 | true"
     );
 }
 
@@ -1064,4 +1070,23 @@ fn clicks_on_field_decorations_focus_the_field_and_ask_the_browser_to_edit_it() 
     );
     // A group with a link keeps clicks to itself.
     assert_eq!(click(&mut nodes, handle_of("lonely")), None);
+}
+
+#[test]
+fn modules_see_their_url_in_import_meta() {
+    let mut nodes = parse(
+        r#"<p id=out></p><script type=module>document.getElementById("out").textContent = new URL("../img/a.png", import.meta.url).href;</script>"#,
+    )
+    .unwrap();
+    let session = DocumentScripts::start(
+        &mut nodes,
+        Some("https://example.com/app/page.html"),
+        &[],
+        &config(),
+        None,
+    )
+    .unwrap();
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(render_text(&nodes), "https://example.com/img/a.png");
 }
