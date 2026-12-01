@@ -74,11 +74,30 @@ pub(super) struct AddressBar {
 struct Edit {
     value: String,
     field: Option<usize>,
+    handle: Option<u32>,
+    secret: bool,
+    dirty: bool,
     replace: bool,
     error: Option<String>,
 }
 
 impl AddressBar {
+    pub(super) fn field_value(&self, index: usize, handle: Option<u32>) -> Option<&str> {
+        let edit = self.edit.as_ref()?;
+        edit.field?;
+        let matches = match (edit.handle, handle) {
+            (Some(a), Some(b)) => a == b,
+            _ => edit.field == Some(index),
+        };
+        matches.then_some(edit.value.as_str())
+    }
+
+    pub(super) fn close_field(&mut self, video: &VideoSubsystem) {
+        if self.edit.as_ref().is_some_and(|edit| edit.field.is_some()) {
+            self.close(video);
+        }
+    }
+
     pub(super) fn handle(
         &mut self,
         event: &Event,
@@ -96,6 +115,9 @@ impl AddressBar {
             self.edit = Some(Edit {
                 value: url,
                 field: None,
+                handle: None,
+                secret: false,
+                dirty: false,
                 replace: true,
                 error: None,
             });
@@ -106,17 +128,29 @@ impl AddressBar {
             return false;
         };
         match event {
-            Event::TextInput { text, .. } => edit.insert(text),
+            Event::TextInput { text, .. } => {
+                edit.insert(text);
+                if edit.field.is_some() {
+                    edit.dirty = true;
+                    sync_field(edit, browser, width, false, false);
+                }
+            }
             Event::KeyDown {
                 keycode: Some(key),
                 keymod,
                 ..
             } => match *key {
                 Keycode::ESCAPE => self.close(video),
+                Keycode::TAB if edit.field.is_some() => {
+                    if edit.dirty {
+                        sync_field(edit, browser, width, true, false);
+                    }
+                    self.close(video);
+                    return false;
+                }
                 Keycode::RETURN | Keycode::KP_ENTER => {
-                    let result = if let Some(field) = edit.field {
-                        let value: String = edit.value.chars().take(MAX_FORM_TEXT).collect();
-                        browser.form_values.insert(field, value);
+                    let result = if edit.field.is_some() {
+                        sync_field(edit, browser, width, edit.dirty, true);
                         Ok(())
                     } else {
                         let mode = browser
@@ -137,6 +171,10 @@ impl AddressBar {
                 Keycode::V if control(*keymod) => {
                     if let Ok(value) = video.clipboard().clipboard_text() {
                         edit.insert(&value);
+                        if edit.field.is_some() {
+                            edit.dirty = true;
+                            sync_field(edit, browser, width, false, false);
+                        }
                     }
                 }
                 Keycode::BACKSPACE => {
@@ -147,10 +185,17 @@ impl AddressBar {
                         edit.value.pop();
                     }
                     edit.error = None;
+                    if edit.field.is_some() {
+                        edit.dirty = true;
+                        sync_field(edit, browser, width, false, false);
+                    }
                 }
                 _ => {}
             },
             Event::MouseButtonUp { .. } => {
+                if edit.field.is_some() && edit.dirty {
+                    sync_field(edit, browser, width, true, false);
+                }
                 self.close(video);
                 return false;
             }
@@ -172,25 +217,43 @@ impl AddressBar {
                 .link(index)
                 .is_some_and(|href| browser.follow_at(href, width)),
             Focus::Control(index) => {
-                if browser.pending() {
-                    return false;
-                }
                 let Some(field) = page.controls.get(index) else {
                     return false;
                 };
                 if field.kind == ControlKind::ScriptButton {
+                    if browser.pending() {
+                        return false;
+                    }
                     browser.message = browser.click_script(&field.name, width).err();
                 } else if field.kind == ControlKind::Submit {
-                    browser.message = browser.submit_form(page, index, width).err();
+                    if browser.is_scripting()
+                        && let Some(handle) = field.handle
+                    {
+                        browser.click_handle(handle, width);
+                    } else {
+                        if browser.pending() {
+                            return false;
+                        }
+                        browser.message = browser.submit_form(page, index, width).err();
+                    }
                 } else {
-                    self.edit = Some(Edit {
-                        value: browser
+                    let value = if browser.is_scripting() {
+                        field.value.clone()
+                    } else {
+                        browser
                             .form_values
                             .get(&index)
                             .unwrap_or(&field.value)
-                            .clone(),
+                            .clone()
+                    };
+                    let replace = !value.is_empty();
+                    self.edit = Some(Edit {
+                        value,
                         field: Some(index),
-                        replace: true,
+                        handle: field.handle,
+                        secret: field.kind == ControlKind::Password,
+                        dirty: false,
+                        replace,
                         error: None,
                     });
                     video.text_input().start();
@@ -251,6 +314,9 @@ impl AddressBar {
             canvas.set_draw_color(SdlColor::RGB(186, 201, 220));
             canvas.draw_rect(field)?;
             let value = match (&self.edit, &browser.remote) {
+                (Some(edit), _) if edit.secret => {
+                    std::borrow::Cow::Owned("•".repeat(edit.value.chars().count()))
+                }
                 (Some(edit), _) => std::borrow::Cow::Borrowed(edit.value.as_str()),
                 (None, Some(remote)) => std::borrow::Cow::Borrowed(remote.url.as_str()),
                 (None, None) => browser.path.to_string_lossy(),
@@ -342,6 +408,17 @@ impl AddressBar {
             39,
         )?;
         Ok(())
+    }
+}
+
+fn sync_field(edit: &Edit, browser: &mut Browser, width: i32, change: bool, enter: bool) {
+    let value: String = edit.value.chars().take(MAX_FORM_TEXT).collect();
+    if browser.is_scripting()
+        && let Some(handle) = edit.handle
+    {
+        browser.input_live(handle, value, change, enter, width);
+    } else if let Some(field) = edit.field {
+        browser.form_values.insert(field, value);
     }
 }
 
@@ -451,6 +528,9 @@ mod tests {
         let mut edit = Edit {
             value: "http://127.0.0.1/old".into(),
             field: None,
+            handle: None,
+            secret: false,
+            dirty: false,
             replace: true,
             error: Some("erro".into()),
         };

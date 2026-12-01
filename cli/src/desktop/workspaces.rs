@@ -167,6 +167,8 @@ impl Workspaces {
         let javascript = std::array::from_fn(|index| {
             Arc::new(if scripting {
                 super::Sites::everywhere()
+            } else if mode == Mode::Public {
+                super::Sites::except(libraries[index].javascript_disabled_hosts())
             } else {
                 super::Sites::listed(libraries[index].javascript_hosts())
             })
@@ -315,13 +317,18 @@ impl Workspaces {
                 let tab = &mut tabs[*active];
                 let remote = tab.browser.remote.as_ref().expect("workspace tab");
                 let host = remote.url.host_str().unwrap_or_default().to_owned();
-                match self.libraries[tab.workspace].toggle_javascript(&host) {
+                let toggled = if self.javascript[tab.workspace].is_default_on() {
+                    self.libraries[tab.workspace].toggle_javascript_disabled(&host)
+                } else {
+                    self.libraries[tab.workspace].toggle_javascript(&host)
+                };
+                match toggled {
                     Ok(enabled) => {
                         self.javascript[tab.workspace].set(&host, enabled);
                         tab.browser.message = Some(if enabled {
                             format!("JavaScript ligado em {host}. Ctrl+J desliga.")
                         } else {
-                            format!("JavaScript desligado em {host}.")
+                            format!("JavaScript desligado em {host}. Ctrl+J liga.")
                         });
                         tab.browser.reload_at(width);
                     }

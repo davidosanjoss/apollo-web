@@ -52,6 +52,15 @@ pub enum Update {
     },
     /// A click on a script button of a local page, by id.
     ClickId(String),
+    /// A click on an element by DOM handle (e.g. keyboard activation of a submit button).
+    ClickHandle(u32),
+    /// Text or password input on a form control of a scripted page.
+    Input {
+        handle: u32,
+        value: String,
+        change: bool,
+        enter: bool,
+    },
     Timer,
     Scroll(i32),
     Network(Vec<NetResponse>),
@@ -533,6 +542,20 @@ pub fn run() -> Result<(), String> {
                 changed
             }),
             Update::ClickId(id) => session.click_id(&mut nodes, &id),
+            Update::ClickHandle(handle) => {
+                session
+                    .click_handle(&mut nodes, handle)
+                    .map(|(changed, href)| {
+                        follow = href;
+                        changed
+                    })
+            }
+            Update::Input {
+                handle,
+                value,
+                change,
+                enter,
+            } => session.input(&mut nodes, handle, &value, change, enter),
             Update::Timer => session.run_timers(&mut nodes),
             Update::Sockets(events) => session.socket_events(&mut nodes, &events),
             Update::Scroll(y) => session.scroll(&mut nodes, y),

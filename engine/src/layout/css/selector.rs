@@ -153,7 +153,7 @@ impl Attribute {
                     .strip_prefix('\'')
                     .and_then(|value| value.strip_suffix('\''))
             }) {
-            quoted
+            quoted.to_owned()
         } else {
             let (plain, tail) = identifier(value)?;
             if !tail.is_empty() {
@@ -164,7 +164,7 @@ impl Attribute {
         Some((
             Self {
                 name: name_part.to_ascii_lowercase(),
-                test: Some((operator, value.to_owned(), insensitive)),
+                test: Some((operator, value, insensitive)),
             },
             rest,
         ))
@@ -368,8 +368,8 @@ impl Compound {
             }
             let (name, rest) = identifier(&remaining[1..])?;
             match prefix {
-                '.' => compound.classes.push(name.to_owned()),
-                '#' => compound.ids.push(name.to_owned()),
+                '.' => compound.classes.push(name),
+                '#' => compound.ids.push(name),
                 ':' if name.eq_ignore_ascii_case("first-child") => compound.first_child_count += 1,
                 _ => return None,
             }
@@ -434,9 +434,44 @@ impl Compound {
     }
 }
 
-fn identifier(value: &str) -> Option<(&str, &str)> {
-    let end = value
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
-        .unwrap_or(value.len());
-    (end != 0).then(|| value.split_at(end))
+fn identifier(value: &str) -> Option<(String, &str)> {
+    let mut output = String::new();
+    let mut chars = value.char_indices().peekable();
+    while let Some(&(index, ch)) = chars.peek() {
+        if ch == '\\' {
+            chars.next();
+            let &(_, escaped) = chars.peek()?;
+            if escaped == '\n' {
+                return None;
+            }
+            if escaped.is_ascii_hexdigit() {
+                let mut code = 0u32;
+                let mut count = 0;
+                while count < 6
+                    && let Some(&(_, digit)) = chars.peek()
+                    && let Some(val) = digit.to_digit(16)
+                {
+                    code = code * 16 + val;
+                    count += 1;
+                    chars.next();
+                }
+                if let Some(&(_, ws)) = chars.peek()
+                    && matches!(ws, ' ' | '\t' | '\n' | '\r' | '\x0c')
+                {
+                    chars.next();
+                }
+                output.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+            } else {
+                chars.next();
+                output.push(escaped);
+            }
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') || !ch.is_ascii() {
+            chars.next();
+            output.push(ch);
+        } else {
+            let rest = &value[index..];
+            return (!output.is_empty()).then_some((output, rest));
+        }
+    }
+    (!output.is_empty()).then_some((output, ""))
 }

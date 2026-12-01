@@ -72,7 +72,7 @@ cargo run --locked -p apollo-cli --features desktop -- window-url http://127.0.0
 
 Use `Tab` e `Shift+Tab` para mover o foco, `Enter` para ativar o controle selecionado, `Backspace` para voltar e `Alt+→` para avançar. No campo do formulário, escreva o valor e confirme com `Enter`. Depois selecione **Enviar** e pressione `Enter` novamente.
 
-O navegador aceita até 64 referências por documento, com 128 KiB por CSS, 512 KiB por imagem comprimida e 6 MiB no total. Até seis buscas rodam ao mesmo tempo, sob um prazo comum de quatro segundos. O renderizador reconhece PNG, JPEG e SVG pelo conteúdo do arquivo e reduz cada imagem a no máximo 256 mil pixels, com 16 MiB de RGBA por página. `<svg>` inline também é desenhado, com no máximo um quarto desse orçamento. Para páginas com carregamento tardio, o motor usa `data-src` ou a opção de `srcset` mais próxima de 640 px quando `src` falta ou é um marcador `data:`. Os atributos `width` e `height` de `<img>` definem o tamanho quando o CSS não define. A página usa o texto alternativo se uma imagem estiver ausente ou for recusada.
+O navegador aceita até 64 referências por documento, com 512 KiB por CSS, 512 KiB por imagem comprimida e 12 MiB no total (scripts usam orçamento próprio de 16 MiB). Até seis buscas rodam ao mesmo tempo, sob um prazo comum de seis segundos. O renderizador reconhece PNG, JPEG e SVG pelo conteúdo do arquivo e reduz cada imagem a no máximo 256 mil pixels, com 16 MiB de RGBA por página. `<svg>` inline também é desenhado, com no máximo um quarto desse orçamento. Para páginas com carregamento tardio, o motor usa `data-src` ou a opção de `srcset` mais próxima de 640 px quando `src` falta ou é um marcador `data:`. Os atributos `width` e `height` de `<img>` definem o tamanho quando o CSS não define. A página usa o texto alternativo se uma imagem estiver ausente ou for recusada.
 
 Para experimentar a Web pública, use o modo separado:
 
@@ -80,19 +80,19 @@ Para experimentar a Web pública, use o modo separado:
 cargo run --locked -p apollo-cli --features desktop -- window-web https://example.com/
 ```
 
-O diagnóstico da sandbox precisa passar antes de abrir a janela pública e verifica também a decodificação PNG no processo isolado. O modo usa HTTPS na porta 443, sem proxy, e recusa nomes locais ou endereços privados e especiais retornados pelo DNS. Links acionados pelo usuário podem abrir outro domínio HTTPS. CSS e imagens podem vir de outros domínios HTTPS públicos e passam pelo [escudo](#escudo-de-anúncios-e-rastreadores). Formulários e redirecionamentos da página mantêm a origem. Os caches do modo público usam um diretório separado dos caches de loopback. [Política de segurança](SECURITY.md)
+O diagnóstico da sandbox precisa passar antes de abrir a janela pública e verifica também a decodificação PNG no processo isolado. O modo usa HTTPS na porta 443, sem proxy, e recusa nomes locais ou endereços privados e especiais retornados pelo DNS. Links acionados pelo usuário, redirecionamentos (até dez) e envios de formulário em páginas com JavaScript podem abrir outro domínio HTTPS público, sempre passando pela lista de bloqueio e pela verificação de DNS. CSS e imagens podem vir de outros domínios HTTPS públicos e passam pelo [escudo](#escudo-de-anúncios-e-rastreadores). Formulários estáticos sem JavaScript mantêm a origem. Os caches do modo público usam um diretório separado dos caches de loopback. [Política de segurança](SECURITY.md)
 
 ## Barra de navegação
 
 Use **Voltar**, **Avançar** e **Recarregar** na barra do topo. Os atalhos são `Alt+←`, `Alt+→` e `F5`. Nos modos em rede, clique no campo de endereço ou use `Ctrl+L`. Pressione `Enter` para abrir e `Esc` para cancelar.
 
-No modo `window-web`, digite um domínio como `example.com` para abrir por HTTPS ou escreva palavras-chave para pesquisar no Google. A consulta é enviada ao provedor somente ao confirmar com `Enter`. O Google pode pedir JavaScript para mostrar os resultados; ligue-o para o site com `Ctrl+J` se quiser. Nos modos `window-url` e `window-js`, o campo aceita endereços de loopback.
+No modo `window-web`, digite um domínio como `example.com` para abrir por HTTPS ou escreva palavras-chave para pesquisar no Google. A consulta é enviada ao provedor somente ao confirmar com `Enter`. Nos modos `window-url` e `window-js`, o campo aceita endereços de loopback.
 
 ## JavaScript com QuickJS-NG
 
 O Apollo executa JavaScript com o QuickJS-NG, compilado dentro do próprio binário e rodando no renderizador isolado de cada documento. Não há Node, Deno nem outro programa externo: as APIs da Web que os scripts usam são escritas no adaptador [`dom.js`](cli/src/javascript/dom.js) sobre um DOM em Rust.
 
-Na Web pública (`window-web`), JavaScript começa desligado. Pressione `Ctrl+J` para ligá-lo no site da aba atual; a página recarrega e a escolha fica salva no workspace. O título da janela mostra se o site está com JavaScript ligado. No modo `window-js`, as páginas de loopback sempre rodam scripts.
+Na Web pública (`window-web`), JavaScript começa ligado por padrão. Pressione `Ctrl+J` para desligá-lo (ou religá-lo) no site da aba atual; a página recarrega e a escolha fica salva no workspace. O título da janela mostra se o site está com JavaScript ligado. No modo `window-js`, as páginas de loopback sempre rodam scripts.
 
 ```sh
 cargo run --locked -p apollo-cli --features desktop -- check-javascript
@@ -103,7 +103,7 @@ Os scripts da página rodam na ordem do documento: primeiro os bloqueantes, depo
 
 O DOM oferece a árvore completa: criar, inserir, mover, clonar e remover nós, `innerHTML`, `outerHTML`, `insertAdjacentHTML`, atributos, `classList`, `dataset`, `style`, fragmentos, `template`, `querySelector` com o subconjunto CSS do motor e algumas pseudoclasses extras, e `closest`/`matches`. Eventos têm captura, borbulhamento, `preventDefault`, `stopPropagation` e atributos como `onclick="..."`. Há `MutationObserver`, `IntersectionObserver` e `ResizeObserver`, `setTimeout`, `setInterval`, `requestAnimationFrame`, `URL`, `URLSearchParams`, `TextEncoder`, `AbortController`, `location`, `history` com `pushState`, `navigator`, `matchMedia` e `getComputedStyle` simplificado.
 
-Cliques na página vão para os scripts, que decidem se um link é seguido. A rolagem é enviada aos scripts até algumas vezes por segundo, para carregamento tardio e cabeçalhos que reagem a ela. `getBoundingClientRect`, `offsetWidth` e afins refazem o layout sob demanda quando o DOM mudou, com limite por tarefa. Imagens, folhas de estilo e scripts inseridos depois do carregamento são buscados pelo processo principal e entram na página. `fetch` e `XMLHttpRequest` assíncrono seguem a política de origem descrita em [SECURITY.md](SECURITY.md#javascript); `document.cookie` e `localStorage` ficam na memória do workspace.
+Cliques na página vão para os scripts, que decidem se um link é seguido. Campos de texto e senha (mascarada) atualizam o DOM pelo setter do protótipo com eventos `input`, `change` e `Enter`, e formulários suportam envio por GET e POST via `submit`, `requestSubmit` e botões de envio. A rolagem é enviada aos scripts até algumas vezes por segundo, para carregamento tardio e cabeçalhos que reagem a ela. `getBoundingClientRect`, `offsetWidth` e afins refazem o layout sob demanda quando o DOM mudou, com limite por tarefa. Imagens, folhas de estilo e scripts inseridos depois do carregamento são buscados pelo processo principal e entram na página. `fetch` e `XMLHttpRequest` assíncrono seguem a política de origem descrita em [SECURITY.md](SECURITY.md#javascript); `document.cookie` e `localStorage` ficam na memória do workspace.
 
 Os timers rodam só na aba ativa, no máximo dez vezes por segundo, e `requestAnimationFrame` corre a 20 quadros por segundo. Uma tarefa que não muda a página não redesenha a janela. Recarregar, navegar, fechar ou hibernar encerra o contexto daquele documento.
 

@@ -882,3 +882,160 @@ fn cssom_rules_reach_layout_without_changing_the_dom_text() {
     assert!(!format!("{:?}", page.commands).contains("\"x\""));
     let _ = session.observe(&mut nodes);
 }
+
+#[test]
+fn input_updates_use_prototype_setter_and_fire_input_change_and_enter() {
+    let (mut nodes, session) = start(
+        r#"
+        <form id=f method=post action="/login">
+            <input type=hidden name=csrf value=tok123>
+            <input id=email type=email name=login>
+            <input id=pass type=password name=passwd>
+            <button id=go type=submit name=step value=next>Next</button>
+        </form>
+        <p id=log></p>
+        <script>
+            const email = document.getElementById("email");
+            const log = document.getElementById("log");
+            // Simulate React's instance value tracker shadowing the prototype setter.
+            const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+            let tracked = email.value;
+            Object.defineProperty(email, "value", {
+                configurable: true,
+                get() { return desc.get.call(this); },
+                set(v) { tracked = String(v); desc.set.call(this, v); },
+            });
+            email.addEventListener("input", (event) => {
+                const changed = email.value !== tracked;
+                tracked = email.value;
+                log.textContent += `input:${email.value}:${changed}:${event.data}|`;
+            });
+            email.addEventListener("change", () => {
+                log.textContent += `change:${email.value}|`;
+            });
+            email.addEventListener("keydown", (event) => {
+                log.textContent += `key:${event.key}:${event.keyCode}|`;
+            });
+            document.getElementById("f").addEventListener("submit", (event) => {
+                log.textContent += `submit:${event.submitter?.id ?? "none"}`;
+            });
+        </script>
+    "#,
+    );
+    let email_handle = session.shared.document.borrow().by_id("email").unwrap();
+    let pass_handle = session.shared.document.borrow().by_id("pass").unwrap();
+    assert!(
+        session
+            .input(&mut nodes, email_handle, "a@b.c", false, false)
+            .unwrap()
+    );
+    assert!(
+        session
+            .input(&mut nodes, pass_handle, "s3cr3t", true, false)
+            .unwrap()
+    );
+    assert!(
+        session
+            .input(&mut nodes, email_handle, "a@b.c", true, true)
+            .unwrap()
+    );
+    let effects = session.take_effects();
+    assert!(effects.errors.is_empty(), "{:?}", effects.errors);
+    assert_eq!(
+        render_text(&nodes),
+        "Next\ninput:a@b.c:true:a@b.c|change:a@b.c|key:Enter:13|submit:go"
+    );
+    let submit = effects.submit.expect("POST submission");
+    assert_eq!(submit.url, "http://127.0.0.1/login");
+    assert_eq!(submit.content_type, "application/x-www-form-urlencoded");
+    assert_eq!(
+        submit.body,
+        "csrf=tok123&login=a%40b.c&passwd=s3cr3t&step=next"
+    );
+    // Exported nodes carry the live value without mutating getAttribute("value").
+    assert!(format!("{nodes:?}").contains("\\u{1}value"));
+}
+
+#[test]
+fn forms_support_request_submit_direct_submit_and_submit_buttons() {
+    let (nodes, session) = start(
+        r#"
+        <form id=getform action="/search">
+            <input id=q name=q value="rust">
+            <button id=prevent type=submit>Go</button>
+        </form>
+        <form id=postform method=post action="/auth">
+            <input name=user value="devis">
+            <input type=checkbox name=remember value=yes checked>
+            <input type=checkbox name=skip value=no>
+        </form>
+        <p id=state></p>
+        <script>
+            const state = document.getElementById("state");
+            const getform = document.getElementById("getform");
+            getform.addEventListener("submit", (event) => {
+                state.textContent += "prevented:" + (event.submitter?.id ?? "none") + "|";
+                event.preventDefault();
+            });
+            document.getElementById("prevent").click();
+            const postform = document.getElementById("postform");
+            postform.addEventListener("submit", () => { state.textContent += "should-not-run"; });
+            // form.submit() submits directly without firing the submit event.
+            postform.submit();
+        </script>
+    "#,
+    );
+    let effects = session.take_effects();
+    assert!(effects.errors.is_empty(), "{:?}", effects.errors);
+    assert_eq!(render_text(&nodes), "Go\nprevented:prevent|");
+    let submit = effects.submit.expect("direct POST submit");
+    assert_eq!(submit.url, "http://127.0.0.1/auth");
+    assert_eq!(submit.body, "user=devis&remember=yes");
+
+    // Now test GET form submission through requestSubmit without preventDefault.
+    let (mut nodes, session) = start(
+        r#"
+        <form id=g action="/find">
+            <input name=term value="apollo web">
+            <input id=btn type=submit name=go value="1">
+        </form>
+        <script>
+            document.getElementById("g").requestSubmit(document.getElementById("btn"));
+        </script>
+    "#,
+    );
+    let effects = session.take_effects();
+    assert!(effects.errors.is_empty(), "{:?}", effects.errors);
+    assert_eq!(
+        effects.navigate.as_deref(),
+        Some("http://127.0.0.1/find?term=apollo+web&go=1")
+    );
+    let _ = session.observe(&mut nodes);
+}
+
+#[test]
+fn dom_parser_returns_real_documents_and_elements_expose_named_node_map() {
+    let (nodes, session) = start(
+        r#"
+        <p id=out></p>
+        <script>
+            const parsed = new DOMParser().parseFromString('<b data-x="1">hi</b>', "text/html");
+            const body = Document.prototype.getElementsByTagName.call(parsed, "body")[0];
+            const bold = body.firstElementChild;
+            const created = document.implementation.createHTMLDocument("t");
+            document.getElementById("out").textContent = [
+                parsed instanceof Document,
+                body?.localName,
+                bold?.textContent,
+                bold?.attributes instanceof NamedNodeMap,
+                bold?.attributes.getNamedItem("data-x")?.value,
+                created instanceof Document,
+                created.title,
+            ].join("|");
+        </script>
+    "#,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(render_text(&nodes), "true|body|hi|true|1|true|t");
+}

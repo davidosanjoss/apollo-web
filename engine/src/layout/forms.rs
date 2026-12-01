@@ -2,6 +2,10 @@ use super::css::attr;
 
 pub const MAX_CONTROLS: usize = 64;
 pub const MAX_FORM_TEXT: usize = 256;
+/// Internal attributes attached by the script DOM when exporting to layout;
+/// scripts never see them.
+pub const HANDLE_ATTRIBUTE: &str = "\u{1}handle";
+pub const VALUE_ATTRIBUTE: &str = "\u{1}value";
 
 #[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -13,18 +17,28 @@ pub struct Form {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ControlKind {
     Text,
+    Password,
     Submit,
     ScriptButton,
+}
+
+impl ControlKind {
+    pub fn is_text(self) -> bool {
+        matches!(self, Self::Text | Self::Password)
+    }
 }
 
 #[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Control {
-    pub form: usize,
+    pub form: Option<usize>,
     pub kind: ControlKind,
     pub name: String,
     pub label: String,
     pub value: String,
+    /// Element handle inside a live JavaScript document, when scripting is active.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub handle: Option<u32>,
 }
 
 impl Control {
@@ -40,7 +54,7 @@ impl Control {
         }
         let label = clean(&crate::render_text(children));
         Some(Self {
-            form: 0,
+            form: None,
             kind: ControlKind::ScriptButton,
             name: id.to_owned(),
             label: if label.is_empty() {
@@ -49,6 +63,65 @@ impl Control {
                 label
             },
             value: String::new(),
+            handle: parse_handle(attrs),
+        })
+    }
+
+    /// Editable inputs and `<input type="submit">` on pages with JavaScript,
+    /// whether or not they sit inside a GET `<form>`.
+    pub(super) fn script_input(
+        form: Option<usize>,
+        tag: &str,
+        attrs: &[(String, String)],
+        children: &[crate::Node],
+    ) -> Option<Self> {
+        if attrs.iter().any(|(name, _)| name == "disabled") {
+            return None;
+        }
+        let kind = match tag {
+            "textarea" => ControlKind::Text,
+            "input" => match attr(attrs, "type")
+                .unwrap_or("text")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "" | "text" | "search" | "email" | "tel" | "url" | "number" => ControlKind::Text,
+                "password" => ControlKind::Password,
+                "submit" => ControlKind::Submit,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let name = attr(attrs, "name").unwrap_or_default();
+        let value = attr(attrs, VALUE_ATTRIBUTE).map_or_else(
+            || {
+                if tag == "textarea" {
+                    crate::render_text(children)
+                } else {
+                    attr(attrs, "value").unwrap_or_default().to_owned()
+                }
+            },
+            str::to_owned,
+        );
+        let label = match kind {
+            ControlKind::Text | ControlKind::Password => attr(attrs, "placeholder")
+                .or_else(|| attr(attrs, "aria-label"))
+                .unwrap_or(name)
+                .to_owned(),
+            ControlKind::Submit => attr(attrs, "value")
+                .filter(|value| !value.is_empty())
+                .unwrap_or("Enviar")
+                .to_owned(),
+            ControlKind::ScriptButton => return None,
+        };
+        Some(Self {
+            form,
+            kind,
+            name: clean(name),
+            label: clean(&label),
+            value: clean(&value),
+            handle: parse_handle(attrs),
         })
     }
 
@@ -75,7 +148,7 @@ impl Control {
         let name = attr(attrs, "name").unwrap_or_default();
         let value = attr(attrs, "value").unwrap_or_default();
         let label = match kind {
-            ControlKind::Text => attr(attrs, "placeholder")
+            ControlKind::Text | ControlKind::Password => attr(attrs, "placeholder")
                 .or_else(|| attr(attrs, "aria-label"))
                 .unwrap_or(name)
                 .to_owned(),
@@ -84,13 +157,18 @@ impl Control {
             ControlKind::Submit => attr(attrs, "value").unwrap_or("Enviar").to_owned(),
         };
         Some(Self {
-            form,
+            form: Some(form),
             kind,
             name: clean(name),
             label: clean(&label),
             value: clean(value),
+            handle: None,
         })
     }
+}
+
+fn parse_handle(attrs: &[(String, String)]) -> Option<u32> {
+    attr(attrs, HANDLE_ATTRIBUTE)?.parse().ok()
 }
 
 fn clean(value: &str) -> String {

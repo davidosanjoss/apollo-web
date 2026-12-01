@@ -183,11 +183,21 @@ pub enum StorageWrite {
     Clear,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormSubmission {
+    pub url: String,
+    pub body: String,
+    pub content_type: String,
+}
+
 /// What scripts asked of the browser process since the last task.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Effects {
     pub requests: Vec<NetRequest>,
     pub navigate: Option<String>,
+    /// A POST form submission from a script or submit button.
+    #[serde(default)]
+    pub submit: Option<FormSubmission>,
     /// `pushState`, `replaceState` and hash changes: the address shown.
     pub url: Option<String>,
     pub history: Option<i32>,
@@ -216,6 +226,11 @@ impl Effects {
                         .is_none_or(|body| body.len() <= MAX_REQUEST_BODY)
             })
             && self.navigate.as_deref().is_none_or(url)
+            && self.submit.as_ref().is_none_or(|submission| {
+                url(&submission.url)
+                    && submission.body.len() <= MAX_REQUEST_BODY
+                    && submission.content_type.len() <= 256
+            })
             && self.url.as_deref().is_none_or(url)
             && self.cookies.len() <= MAX_COOKIE_WRITES
             && self.cookies.iter().all(|cookie| cookie.len() <= 4096)
@@ -270,7 +285,20 @@ impl Shared {
         let mut effects = self.effects.borrow_mut();
         match kind {
             "error" if effects.errors.len() < MAX_ERRORS => effects.errors.push(value),
-            "navigate" if value.len() <= 8192 => effects.navigate = Some(value),
+            "navigate" if value.len() <= 8192 => {
+                effects.submit = None;
+                effects.navigate = Some(value);
+            }
+            "submit" => {
+                if let Ok(submission) = serde_json::from_str::<FormSubmission>(&value)
+                    && submission.url.len() <= 8192
+                    && submission.body.len() <= MAX_REQUEST_BODY
+                    && submission.content_type.len() <= 256
+                {
+                    effects.navigate = None;
+                    effects.submit = Some(submission);
+                }
+            }
             "url" if value.len() <= 8192 => effects.url = Some(value),
             "history" => {
                 effects.history = value.parse().ok().filter(|delta: &i32| delta.abs() <= 64)
@@ -501,6 +529,14 @@ fn install_natives<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result
         .document
         .borrow_mut()
         .remove_attribute(handle, &name));
+    native!("setValue", |s, handle: u32, value: String| s
+        .document
+        .borrow_mut()
+        .set_value(handle, value));
+    native!("clearValue", |s, handle: u32| s
+        .document
+        .borrow_mut()
+        .clear_value(handle));
     native!("data", |s, handle: u32| s.document.borrow().data(handle));
     native!("setData", |s, handle: u32, value: String| s
         .document
@@ -985,6 +1021,44 @@ impl DocumentScripts {
         };
         Ok(self
             .task(nodes, |session| session.call("click", target, 0, 0))?
+            .0)
+    }
+
+    /// Clicks an element by handle, returning the link to follow if any.
+    pub fn click_handle(
+        &self,
+        nodes: &mut Vec<Node>,
+        handle: u32,
+    ) -> Result<(bool, Option<String>), String> {
+        if !self.shared.document.borrow().connected(handle) {
+            return Ok((false, None));
+        }
+        let (changed, href) = self.task(nodes, |session| session.call("click", handle, 0, 0))?;
+        Ok((changed, (!href.is_empty()).then_some(href)))
+    }
+
+    /// Updates a form control via its prototype value setter and dispatches
+    /// `input`, `change`, and optionally `Enter` key / form submit events.
+    pub fn input(
+        &self,
+        nodes: &mut Vec<Node>,
+        handle: u32,
+        value: &str,
+        change: bool,
+        enter: bool,
+    ) -> Result<bool, String> {
+        if !self.shared.document.borrow().connected(handle) {
+            return Ok(false);
+        }
+        let payload = serde_json::json!({
+            "handle": handle,
+            "value": value,
+            "change": change,
+            "enter": enter,
+        })
+        .to_string();
+        Ok(self
+            .task(nodes, |session| session.call("input", payload, 0, 0))?
             .0)
     }
 

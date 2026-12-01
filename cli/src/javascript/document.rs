@@ -68,6 +68,9 @@ pub(super) struct Document {
     /// Constructed sheets in `document.adoptedStyleSheets`, exported as a
     /// last stylesheet.
     adopted: String,
+    /// Current form control values written via JS properties or user input,
+    /// separate from HTML `value` attributes so `defaultValue` stays intact.
+    values: HashMap<u32, String>,
 }
 
 impl Document {
@@ -82,6 +85,7 @@ impl Document {
             canvases: std::collections::HashSet::new(),
             sheets: HashMap::new(),
             adopted: String::new(),
+            values: HashMap::new(),
             generation: 0,
             order: Vec::new(),
             geometry: HashMap::new(),
@@ -191,6 +195,26 @@ impl Document {
         true
     }
 
+    /// Sets the live value of a form control without mutating its HTML attribute.
+    pub fn set_value(&mut self, handle: u32, value: String) -> bool {
+        if self.kind(handle) != 1 || value.len() > MAX_VALUE {
+            return false;
+        }
+        if self.values.get(&handle).is_some_and(|old| old == &value) {
+            return true;
+        }
+        self.values.insert(handle, value);
+        self.touch(handle);
+        true
+    }
+
+    /// Clears a form control's dirty value so it falls back to its HTML attribute.
+    pub fn clear_value(&mut self, handle: u32) {
+        if self.values.remove(&handle).is_some() {
+            self.touch(handle);
+        }
+    }
+
     fn export_children(&self, handle: u32, order: &mut Vec<u32>) -> Vec<Node> {
         let Some(slot) = self.slot(handle) else {
             return Vec::new();
@@ -211,6 +235,18 @@ impl Document {
                     attrs.push((
                         apollo_engine::layout::CANVAS_ATTRIBUTE.to_owned(),
                         handle.to_string(),
+                    ));
+                }
+                if matches!(name.as_str(), "input" | "textarea" | "button" | "select") {
+                    attrs.push((
+                        apollo_engine::layout::forms::HANDLE_ATTRIBUTE.to_owned(),
+                        handle.to_string(),
+                    ));
+                }
+                if let Some(value) = self.values.get(&handle) {
+                    attrs.push((
+                        apollo_engine::layout::forms::VALUE_ATTRIBUTE.to_owned(),
+                        value.clone(),
                     ));
                 }
                 let mut children = self.export_children(handle, order);

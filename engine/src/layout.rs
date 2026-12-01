@@ -6,7 +6,7 @@ pub use css::parse_color;
 pub mod forms;
 pub mod query;
 pub mod svg;
-use forms::{Control, ControlKind, Form, MAX_CONTROLS};
+use forms::{Control, Form, MAX_CONTROLS};
 
 use assets::{Assets, Bitmap};
 
@@ -184,10 +184,10 @@ impl Page {
             && self.forms.iter().all(|form| form.action.len() <= 8192)
             && self.controls.len() <= MAX_CONTROLS
             && self.controls.iter().all(|control| {
-                (if control.kind == ControlKind::ScriptButton {
+                (if control.kind == forms::ControlKind::ScriptButton {
                     forms::valid_script_id(&control.name)
                 } else {
-                    control.form < self.forms.len()
+                    control.form.is_none_or(|form| form < self.forms.len())
                 }) && [&control.name, &control.label, &control.value]
                     .into_iter()
                     .all(|value| {
@@ -327,8 +327,13 @@ pub fn layout_with_assets(
     width: i32,
     measure: impl FnMut(&str, u16, Face) -> i32,
 ) -> Page {
-    let mut sheet =
-        Stylesheet::from_document(nodes, &assets.styles, &assets.hidden, width.clamp(1, 8192));
+    let mut sheet = Stylesheet::from_document(
+        nodes,
+        &assets.styles,
+        &assets.hidden,
+        width.clamp(1, 8192),
+        assets.scripting,
+    );
     sheet.keep_fixed = assets.scripting;
     let viewport_height = if assets.viewport_height > 0 {
         assets.viewport_height.min(8192)
@@ -883,6 +888,10 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         else {
             return;
         };
+        // With scripting, `<noscript>` is inert.
+        if name == "noscript" && self.scripting {
+            return;
+        }
         if name == "br" {
             let height = style
                 .line_height
@@ -980,20 +989,34 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             return;
         }
 
-        if self.scripting
-            && name == "button"
-            && self.page.controls.len() < MAX_CONTROLS
-            && let Some(control) = Control::script_button(attrs, children)
-        {
-            self.control(control, line);
-            return;
-        }
-        if let Some(form) = self.form
+        if self.scripting {
+            if name == "button"
+                && self.page.controls.len() < MAX_CONTROLS
+                && let Some(control) = Control::script_button(attrs, children)
+            {
+                self.control(control, style, line);
+                return;
+            }
+            if matches!(name.as_str(), "input" | "textarea")
+                && self.page.controls.len() < MAX_CONTROLS
+                && let Some(control) = Control::script_input(self.form, name, attrs, children)
+            {
+                // A flex item already got its slot from the row, often
+                // through `width: 0; flex-grow: 1`: the field fills it.
+                let mut style = style;
+                if row_item {
+                    style.width = Some(css::Width::Percent(100));
+                    style.display = Display::Inline;
+                }
+                self.control(control, style, line);
+                return;
+            }
+        } else if let Some(form) = self.form
             && matches!(name.as_str(), "input" | "button")
             && self.page.controls.len() < MAX_CONTROLS
             && let Some(control) = Control::from_node(form, name, attrs, children)
         {
-            self.control(control, line);
+            self.control(control, style, line);
             return;
         }
         let previous_form = self.form;
@@ -1930,22 +1953,36 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         }
     }
 
-    fn control(&mut self, control: Control, line: &mut Line) {
-        let width = (if control.kind == ControlKind::Text {
-            240
-        } else {
-            104
-        })
-        .min((line.right - line.left).max(1));
-        if line.x > line.left && width + 8 > line.right - line.x {
+    fn control(&mut self, control: Control, style: Style, line: &mut Line) {
+        let available = (line.right - line.left).max(1);
+        let default_width = if control.kind.is_text() { 240 } else { 104 };
+        let width = style
+            .width
+            .map_or(default_width, |width| width.resolve(available))
+            .min(available)
+            .max(1);
+        let height = style.height.map_or(30, |height| height.clamp(24, 120));
+        let [margin_top, _, margin_bottom, margin_left] = style.margin;
+        let margin_top = margin_top.unwrap_or(0);
+        let margin_bottom = margin_bottom.unwrap_or(0);
+        let margin_left = margin_left.unwrap_or(0);
+        let block = style.display == Display::Block;
+        if block || (line.x > line.left && width + 8 > line.right - line.x) {
             self.finish_line(line);
         }
-        let x = (line.x + if line.x > line.left { 8 } else { 0 }).min(line.right);
+        if block && margin_top > 0 {
+            self.advance(margin_top);
+        }
+        let x = if block {
+            (line.left + margin_left.max(0)).min(line.right)
+        } else {
+            (line.x + if line.x > line.left { 8 } else { 0 }).min(line.right)
+        };
         let bounds = Rect {
             x,
             y: self.y,
             width,
-            height: 30,
+            height,
         };
         let index = self.page.controls.len();
         self.page.controls.push(control);
@@ -1957,6 +1994,12 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         line.x = (x + width).min(line.right);
         line.height = line.height.max(bounds.height);
         line.pending_space = false;
+        if block {
+            self.finish_line(line);
+            if margin_bottom > 0 {
+                self.advance(margin_bottom);
+            }
+        }
     }
 
     fn image(&mut self, index: usize, style: Style, link: Option<usize>, line: &mut Line) {
@@ -2103,7 +2146,7 @@ fn line_height(size: u16) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{forms::ControlKind, *};
 
     fn page(source: &str, width: i32) -> Page {
         layout(&crate::parse(source).unwrap(), width, |text, _| {
@@ -2391,6 +2434,30 @@ mod tests {
     }
 
     #[test]
+    fn noscript_is_inert_when_scripts_run() {
+        let html = "<noscript><style>body{opacity:0}</style><p>sem js</p></noscript><p>texto</p>";
+        let nodes = crate::parse(html).unwrap();
+        let text = |scripting| {
+            let assets = Assets {
+                scripting,
+                ..Assets::default()
+            };
+            layout_with_assets(&nodes, assets, 300, |word, _, _| word.len() as i32 * 5)
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    Paint::Text { value, .. } => Some(value.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(text(true), "texto");
+        // Without scripts the fallback shows.
+        assert_eq!(text(false), "sem js texto");
+    }
+
+    #[test]
     fn wrapping_rows_move_items_that_do_not_fit_to_a_new_line() {
         let page = page(
             "<div style='display:flex;flex-wrap:wrap;column-gap:10px;row-gap:4px;width:100px'>\
@@ -2574,6 +2641,51 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Focus::Link(0), Focus::Control(0), Focus::Control(1)]
         );
+    }
+
+    #[test]
+    fn scripting_pages_expose_text_password_and_submit_controls_with_handles() {
+        let mut nodes =
+            crate::parse("<form method=post><input type=email name=login placeholder=Email><input type=password name=passwd><input type=submit value=Next></form><textarea name=note>hi</textarea>")
+                .unwrap();
+        // Attach internal handle and live value attributes as Document::export does.
+        fn tag_handles(nodes: &mut [Node], next: &mut u32) {
+            for node in nodes {
+                if let Node::Element {
+                    name,
+                    attrs,
+                    children,
+                } = node
+                {
+                    if matches!(name.as_str(), "input" | "textarea") {
+                        attrs.push((forms::HANDLE_ATTRIBUTE.into(), next.to_string()));
+                        if *next == 1 {
+                            attrs.push((forms::VALUE_ATTRIBUTE.into(), "alice@example.com".into()));
+                        }
+                        *next += 1;
+                    }
+                    tag_handles(children, next);
+                }
+            }
+        }
+        let mut next = 1;
+        tag_handles(&mut nodes, &mut next);
+        let assets = Assets {
+            scripting: true,
+            ..Assets::default()
+        };
+        let page = layout_with_assets(&nodes, assets, 500, |word, _, _| word.len() as i32 * 8);
+        assert!(page.validate());
+        assert_eq!(page.controls.len(), 4);
+        assert_eq!(page.controls[0].kind, ControlKind::Text);
+        assert_eq!(page.controls[0].value, "alice@example.com");
+        assert_eq!(page.controls[0].handle, Some(1));
+        assert_eq!(page.controls[1].kind, ControlKind::Password);
+        assert_eq!(page.controls[1].handle, Some(2));
+        assert_eq!(page.controls[2].kind, ControlKind::Submit);
+        assert_eq!(page.controls[2].label, "Next");
+        assert_eq!(page.controls[3].kind, ControlKind::Text);
+        assert_eq!(page.controls[3].value, "hi");
     }
 
     #[test]

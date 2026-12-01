@@ -34,8 +34,10 @@ struct Data {
     favorites: Vec<String>,
     history: Vec<String>,
     history_enabled: bool,
-    /// Hosts where the user turned JavaScript on with Ctrl+J.
+    /// Hosts where the user turned JavaScript on with Ctrl+J (opt-in modes).
     javascript: Vec<String>,
+    /// Hosts where the user turned JavaScript off with Ctrl+J (public Web).
+    javascript_disabled: Vec<String>,
 }
 
 const JAVASCRIPT_LIMIT: usize = 512;
@@ -114,7 +116,11 @@ impl Library {
         self.data.javascript.clone()
     }
 
-    /// Turns JavaScript on or off for a host and returns the new state.
+    pub(super) fn javascript_disabled_hosts(&self) -> Vec<String> {
+        self.data.javascript_disabled.clone()
+    }
+
+    /// Turns JavaScript on or off for a host (opt-in mode) and returns the new state.
     pub(super) fn toggle_javascript(&mut self, host: &str) -> Result<bool, String> {
         if host.is_empty() || host.len() > 253 {
             return Err("Endereço sem nome de site.".into());
@@ -131,6 +137,30 @@ impl Library {
             true
         })?;
         Ok(enabled)
+    }
+
+    /// Turns JavaScript off or back on for a host (default-on mode) and returns
+    /// whether JavaScript is now enabled on that host.
+    pub(super) fn toggle_javascript_disabled(&mut self, host: &str) -> Result<bool, String> {
+        if host.is_empty() || host.len() > 253 {
+            return Err("Endereço sem nome de site.".into());
+        }
+        let disabled = !self
+            .data
+            .javascript_disabled
+            .iter()
+            .any(|item| item == host);
+        self.change(|data| {
+            data.javascript_disabled.retain(|item| item != host);
+            if disabled {
+                if data.javascript_disabled.len() >= JAVASCRIPT_LIMIT {
+                    data.javascript_disabled.remove(0);
+                }
+                data.javascript_disabled.push(host.to_owned());
+            }
+            true
+        })?;
+        Ok(!disabled)
     }
 
     fn entries(&self, list: List) -> &[String] {
@@ -367,13 +397,18 @@ fn read(path: &Path) -> io::Result<Data> {
     if data.favorites.len() > FAVORITE_LIMIT
         || data.history.len() > HISTORY_LIMIT
         || data.javascript.len() > JAVASCRIPT_LIMIT
-        || data.javascript.iter().any(|host| {
-            host.is_empty()
-                || host.len() > 253
-                || !host.chars().all(|ch| {
-                    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '[' | ']' | ':')
-                })
-        })
+        || data.javascript_disabled.len() > JAVASCRIPT_LIMIT
+        || data
+            .javascript
+            .iter()
+            .chain(&data.javascript_disabled)
+            .any(|host| {
+                host.is_empty()
+                    || host.len() > 253
+                    || !host.chars().all(|ch| {
+                        ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '[' | ']' | ':')
+                    })
+            })
         || data.favorites.iter().chain(&data.history).any(|url| {
             url.len() > URL_BYTES || !Url::parse(url).is_ok_and(|parsed| parsed.as_str() == url)
         })
@@ -491,5 +526,35 @@ mod tests {
             ["https://example.com/first", "https://example.com/second"]
         );
         assert!(stored.history.is_empty());
+    }
+
+    #[test]
+    fn public_javascript_starts_enabled_and_persists_per_host_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pessoal.json");
+        let mut library = Library::at(Some(file.clone()));
+        let sites = super::super::Sites::except(library.javascript_disabled_hosts());
+        let example = Url::parse("https://example.com/").unwrap();
+        let other = Url::parse("https://rust-lang.org/").unwrap();
+        assert!(sites.enabled(&example));
+        assert!(sites.enabled(&other));
+
+        let enabled = library.toggle_javascript_disabled("example.com").unwrap();
+        assert!(!enabled);
+        sites.set("example.com", enabled);
+        assert!(!sites.enabled(&example));
+        assert!(sites.enabled(&other));
+
+        // Persisted across reloads.
+        let reloaded = Library::at(Some(file));
+        let reloaded_sites = super::super::Sites::except(reloaded.javascript_disabled_hosts());
+        assert!(!reloaded_sites.enabled(&example));
+        assert!(reloaded_sites.enabled(&other));
+
+        // Second toggle turns JavaScript back on.
+        let enabled = library.toggle_javascript_disabled("example.com").unwrap();
+        assert!(enabled);
+        sites.set("example.com", enabled);
+        assert!(sites.enabled(&example));
     }
 }

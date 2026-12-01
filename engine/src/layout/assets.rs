@@ -253,6 +253,7 @@ fn discover_into(nodes: &[Node], found: &mut Vec<Resource>, scripting: bool) {
                     attr(attrs, "src").map(|src| (ResourceKind::Script, src))
                 }
                 "template" | "script" => continue,
+                "noscript" if scripting => continue,
                 _ => None,
             };
             if let Some((kind, href)) = resource

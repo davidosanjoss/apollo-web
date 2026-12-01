@@ -92,11 +92,16 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
         let (width, height) = canvas.output_size()?;
         let viewport = (height as i32 - BAR_HEIGHT).max(1);
         let mut changed = false;
-        for tab in &mut tabs {
+        for (index, tab) in tabs.iter_mut().enumerate() {
             let (updated, visit) = tab.poll();
             changed |= updated;
-            if let (Some(workspaces), Some(url)) = (&mut workspaces, visit) {
-                workspaces.record_visit(tab, url);
+            if let Some(url) = visit {
+                if index == active {
+                    address.close_field(&video);
+                }
+                if let Some(workspaces) = &mut workspaces {
+                    workspaces.record_visit(tab, url);
+                }
             }
         }
         if let Some(filters) = workspaces.as_mut().and_then(|w| w.filters.as_mut())
@@ -125,6 +130,7 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
                 &mut fonts,
                 &tab.page,
                 &tab.browser,
+                &address,
                 width,
                 viewport as u32,
             )?;
@@ -299,14 +305,21 @@ fn run_browser(browser: Browser, mut workspaces: Option<Workspaces>) -> Result<(
             } if y >= BAR_HEIGHT => {
                 let page_y = y - BAR_HEIGHT + browser.scroll;
                 let focus = page.focus_at(x, page_y);
-                // Text fields and form buttons keep the browser's own handling;
-                // everything else goes to the page's scripts when they run.
-                let own_control = matches!(focus, Some(Focus::Control(index))
-                    if page.controls.get(index).is_some_and(|control| control.kind != ControlKind::ScriptButton));
+                let is_text = matches!(focus, Some(Focus::Control(index))
+                    if page.controls.get(index).is_some_and(|control| control.kind.is_text()));
+                // On scripted pages, buttons and links go to scripts; text/password
+                // fields open the browser editor and also notify scripts of focus/click.
+                let own_control = is_text
+                    || (!browser.is_scripting()
+                        && matches!(focus, Some(Focus::Control(index))
+                            if page.controls.get(index).is_some_and(|control| control.kind != ControlKind::ScriptButton)));
                 if !own_control && browser.click_live(x, page_y, width as i32) {
                     browser.focus = focus;
                 } else if let Some(focus) = focus {
                     browser.focus = Some(focus);
+                    if is_text {
+                        browser.click_live(x, page_y, width as i32);
+                    }
                     if address.activate(browser, page, focus, &video, width as i32) {
                         *page = browser.page(&mut fonts, width as i32)?;
                     }
@@ -392,12 +405,19 @@ impl Browser {
                 height: 600,
                 sent_scroll: 0,
                 scroll_sent_at: Instant::now(),
+                pending_input: None,
                 pending_click: None,
                 protect: true,
                 blocked: network::Blocked::default(),
                 sockets: network::sockets::Hub::default(),
             }),
         }
+    }
+
+    fn is_scripting(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| remote.scripting && remote.live.is_some())
     }
 
     fn pending(&self) -> bool {
@@ -529,6 +549,7 @@ impl Browser {
                 if navigation {
                     self.notice = None;
                     remote.sent_scroll = self.scroll;
+                    remote.pending_input = None;
                     remote.pending_click = None;
                     remote.sockets.close_all();
                 }
@@ -576,7 +597,19 @@ impl Browser {
                     remote.url = url;
                 }
                 let target = result.follow.or(effects.navigate);
-                if let Some(href) = target {
+                if let Some(submission) = effects.submit {
+                    match remote.session.mode().redirect(&remote.url, &submission.url) {
+                        Ok(url) => {
+                            let post = network::Post {
+                                body: submission.body,
+                                content_type: submission.content_type,
+                                origin: Some(remote.url.origin().ascii_serialization()),
+                            };
+                            remote.start_post(Action::Follow, url, post);
+                        }
+                        Err(error) => self.message = Some(error),
+                    }
+                } else if let Some(href) = target {
                     match remote.session.mode().resolve_link(&remote.url, &href) {
                         Ok(url) => remote.start(Action::Follow, url, None),
                         Err(error) => self.message = Some(error),
@@ -592,6 +625,23 @@ impl Browser {
                     && let (Some(html), Some(live)) = (remote.html.clone(), remote.live.clone())
                 {
                     remote.requests_job(html, live, effects.requests);
+                } else if let Some(pending) = remote.pending_input.take()
+                    && remote.scripting
+                    && let (Some(html), Some(live)) = (remote.html.clone(), remote.live.clone())
+                {
+                    remote.start_job(
+                        Action::Script,
+                        remote.url.clone(),
+                        Some(html),
+                        Some(live),
+                        Update::Input {
+                            handle: pending.handle,
+                            value: pending.value,
+                            change: pending.change,
+                            enter: pending.enter,
+                        },
+                    );
+                    return true;
                 } else if let Some((x, y)) = remote.pending_click.take()
                     && remote.scripting
                     && let (Some(html), Some(live)) = (remote.html.clone(), remote.live.clone())
@@ -710,6 +760,70 @@ impl Browser {
         true
     }
 
+    /// Clicks a DOM element by handle (e.g. keyboard Enter on a submit button).
+    fn click_handle(&mut self, handle: u32, width: i32) {
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        if !remote.scripting || remote.job.is_some() {
+            return;
+        }
+        let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone()) else {
+            return;
+        };
+        remote.width = width;
+        remote.start_job(
+            Action::Script,
+            remote.url.clone(),
+            Some(input),
+            Some(live),
+            Update::ClickHandle(handle),
+        );
+    }
+
+    /// Sends text/password edits and `change`/`Enter` events to a scripted page.
+    fn input_live(&mut self, handle: u32, value: String, change: bool, enter: bool, width: i32) {
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        if !remote.scripting {
+            return;
+        }
+        let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone()) else {
+            return;
+        };
+        remote.width = width;
+        match &remote.job {
+            None => remote.start_job(
+                Action::Script,
+                remote.url.clone(),
+                Some(input),
+                Some(live),
+                Update::Input {
+                    handle,
+                    value,
+                    change,
+                    enter,
+                },
+            ),
+            Some(job) if matches!(job.action, Action::Script | Action::Resize) => {
+                let (change, enter) = match &remote.pending_input {
+                    Some(previous) if previous.handle == handle => {
+                        (change || previous.change, enter || previous.enter)
+                    }
+                    _ => (change, enter),
+                };
+                remote.pending_input = Some(PendingInput {
+                    handle,
+                    value,
+                    change,
+                    enter,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Tells the page's scripts where the user scrolled, at most a few
     /// times per second, so lazy loading and sticky headers react.
     fn sync_scroll(&mut self, width: i32) -> bool {
@@ -801,18 +915,19 @@ impl Browser {
             return Err("Formulários usam o modo window-url.".into());
         };
         let control = page.controls.get(index).ok_or("Controle indisponível.")?;
+        let form_index = control.form.ok_or("Formulário indisponível.")?;
         let form = page
             .forms
-            .get(control.form)
+            .get(form_index)
             .ok_or("Formulário indisponível.")?;
         let mut url = remote.session.mode().resolve(&remote.url, &form.action)?;
         url.set_query(None);
         {
             let mut query = url.query_pairs_mut();
             for (id, field) in page.controls.iter().enumerate() {
-                if field.form == control.form
+                if field.form == Some(form_index)
                     && !field.name.is_empty()
-                    && (field.kind == ControlKind::Text || id == index)
+                    && (field.kind.is_text() || id == index)
                 {
                     let value = self.form_values.get(&id).unwrap_or(&field.value);
                     query.append_pair(&field.name, value);
@@ -1000,39 +1115,60 @@ impl Browser {
 }
 
 /// Sites where JavaScript runs, per workspace. Local `window-js` sessions
-/// run it everywhere; on the public Web it is off unless the user turned it
-/// on for the site with Ctrl+J.
+/// run it everywhere; on the public Web it starts on by default and Ctrl+J
+/// disables or reenables it per host; `window-url` starts off.
 #[derive(Default)]
 pub(super) struct Sites {
-    everywhere: bool,
-    hosts: std::sync::RwLock<std::collections::BTreeSet<String>>,
+    default_on: bool,
+    locked: bool,
+    /// Exceptions to `default_on`: disabled hosts when `default_on` is true,
+    /// enabled hosts when `default_on` is false.
+    exceptions: std::sync::RwLock<std::collections::BTreeSet<String>>,
 }
 
 impl Sites {
     pub(super) fn everywhere() -> Self {
         Self {
-            everywhere: true,
-            ..Self::default()
+            default_on: true,
+            locked: true,
+            exceptions: Default::default(),
+        }
+    }
+
+    pub(super) fn except(disabled: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            default_on: true,
+            locked: false,
+            exceptions: std::sync::RwLock::new(disabled.into_iter().collect()),
         }
     }
 
     pub(super) fn listed(hosts: impl IntoIterator<Item = String>) -> Self {
         Self {
-            everywhere: false,
-            hosts: std::sync::RwLock::new(hosts.into_iter().collect()),
+            default_on: false,
+            locked: false,
+            exceptions: std::sync::RwLock::new(hosts.into_iter().collect()),
         }
     }
 
     pub(super) fn enabled(&self, url: &reqwest::Url) -> bool {
-        self.everywhere
-            || url
-                .host_str()
-                .is_some_and(|host| self.hosts.read().is_ok_and(|hosts| hosts.contains(host)))
+        if self.locked {
+            return true;
+        }
+        let listed = url.host_str().is_some_and(|host| {
+            self.exceptions
+                .read()
+                .is_ok_and(|hosts| hosts.contains(host))
+        });
+        if self.default_on { !listed } else { listed }
     }
 
     pub(super) fn set(&self, host: &str, enabled: bool) {
-        if let Ok(mut hosts) = self.hosts.write() {
-            if enabled {
+        if self.locked {
+            return;
+        }
+        if let Ok(mut hosts) = self.exceptions.write() {
+            if enabled != self.default_on {
                 hosts.insert(host.to_owned());
             } else {
                 hosts.remove(host);
@@ -1041,8 +1177,19 @@ impl Sites {
     }
 
     pub(super) fn is_everywhere(&self) -> bool {
-        self.everywhere
+        self.locked
     }
+
+    pub(super) fn is_default_on(&self) -> bool {
+        self.default_on
+    }
+}
+
+struct PendingInput {
+    handle: u32,
+    value: String,
+    change: bool,
+    enter: bool,
 }
 
 struct Remote {
@@ -1064,6 +1211,9 @@ struct Remote {
     /// The scroll position scripts last heard about.
     sent_scroll: i32,
     scroll_sent_at: Instant,
+    /// An input update that arrived while a script task ran; flushed before
+    /// any pending click so submit buttons see the latest field value.
+    pending_input: Option<PendingInput>,
     /// A click that arrived while a script task ran; it goes to the page
     /// as soon as that task ends.
     pending_click: Option<(i32, i32)>,
@@ -1140,7 +1290,19 @@ impl Remote {
         url: reqwest::Url,
         html: Option<std::sync::Arc<RenderInput>>,
     ) {
-        self.start_job(action, url, html, None, Update::Layout);
+        self.spawn_job(action, url, None, html, None, Update::Layout, Vec::new());
+    }
+
+    fn start_post(&mut self, action: Action, url: reqwest::Url, post: network::Post) {
+        self.spawn_job(
+            action,
+            url,
+            Some(post),
+            None,
+            None,
+            Update::Layout,
+            Vec::new(),
+        );
     }
 
     fn start_job(
@@ -1151,7 +1313,7 @@ impl Remote {
         live: Option<LiveSession>,
         update: Update,
     ) {
-        self.spawn_job(action, url, html, live, update, Vec::new());
+        self.spawn_job(action, url, None, html, live, update, Vec::new());
     }
 
     /// Carries out requests scripts made in the last task, then delivers
@@ -1165,6 +1327,7 @@ impl Remote {
         self.spawn_job(
             Action::Script,
             self.url.clone(),
+            None,
             Some(html),
             Some(live),
             Update::Layout,
@@ -1172,10 +1335,12 @@ impl Remote {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_job(
         &mut self,
         action: Action,
         url: reqwest::Url,
+        post: Option<network::Post>,
         html: Option<std::sync::Arc<RenderInput>>,
         live: Option<LiveSession>,
         update: Update,
@@ -1183,11 +1348,8 @@ impl Remote {
     ) {
         let renderer = self.renderer.clone();
         let session = self.session.clone();
-        let scripting = if html.is_some() {
-            self.scripting
-        } else {
-            self.javascript.enabled(&url)
-        };
+        let javascript = self.javascript.clone();
+        let existing_scripting = self.scripting;
         let protect = self.protect;
         let width = self.width;
         let height = self.height;
@@ -1195,11 +1357,13 @@ impl Remote {
         std::thread::spawn(move || {
             let result = (|| {
                 let mut blocked = None;
-                let (url, html) = match html {
-                    Some(html) => (url, html),
+                let (url, html, scripting) = match html {
+                    Some(html) => (url, html, existing_scripting),
                     None => {
                         renderer.probe()?;
-                        let (url, html) = session.fetch(url, matches!(action, Action::Reload))?;
+                        let (url, html) =
+                            session.fetch_with_post(url, post, matches!(action, Action::Reload))?;
+                        let scripting = javascript.enabled(&url);
                         let discovery = renderer.discover(&html, scripting)?;
                         let hidden = if protect {
                             session.hidden_selectors(&url, &discovery.classes, &discovery.ids)
@@ -1218,7 +1382,7 @@ impl Remote {
                         if scripting {
                             subresources::fetch_module_graph(&session, &renderer, &url, &mut input);
                         }
-                        (url, std::sync::Arc::new(input))
+                        (url, std::sync::Arc::new(input), scripting)
                     }
                 };
                 let mut script_blocked = network::Blocked::default();
@@ -1262,6 +1426,7 @@ impl Remote {
                         if effects.requests.is_empty()
                             || started.elapsed() >= NETWORK_WAIT
                             || effects.navigate.is_some()
+                            || effects.submit.is_some()
                             || frame.follow.is_some()
                         {
                             break;
@@ -1278,6 +1443,7 @@ impl Remote {
                         let more = next.effects;
                         effects.requests = more.requests;
                         effects.navigate = more.navigate.or(effects.navigate);
+                        effects.submit = more.submit.or(effects.submit);
                         effects.url = more.url.or(effects.url);
                         effects.history = more.history.or(effects.history);
                         effects.scroll = more.scroll.or(effects.scroll);
@@ -1497,13 +1663,14 @@ fn draw(
     fonts: &mut Fonts<'_>,
     page: &Page,
     browser: &Browser,
+    address: &AddressBar,
     width: u32,
     viewport: u32,
 ) -> Result<(), String> {
     canvas.set_draw_color(SdlColor::RGB(255, 255, 255));
     canvas.clear();
     canvas.set_clip_rect(Rect::new(0, BAR_HEIGHT, width, viewport));
-    paint(canvas, fonts, page, browser, viewport as i32)?;
+    paint(canvas, fonts, page, browser, address, viewport as i32)?;
     canvas.set_clip_rect(None);
 
     canvas.set_draw_color(SdlColor::RGB(235, 240, 246));
@@ -1516,6 +1683,7 @@ fn paint(
     fonts: &mut Fonts<'_>,
     page: &Page,
     browser: &Browser,
+    address: &AddressBar,
     viewport: i32,
 ) -> Result<(), String> {
     // Fixed elements stay put while the page scrolls and paint over it.
@@ -1572,17 +1740,32 @@ fn paint(
             Paint::Control { control, .. } => {
                 let field = &page.controls[*control];
                 let rect = Rect::new(bounds.x, y, bounds.width as u32, bounds.height as u32);
-                canvas.set_draw_color(SdlColor::RGB(237, 242, 249));
+                canvas.set_draw_color(if field.kind.is_text() {
+                    SdlColor::RGB(255, 255, 255)
+                } else {
+                    SdlColor::RGB(237, 242, 249)
+                });
                 canvas.fill_rect(rect)?;
                 canvas.set_draw_color(SdlColor::RGB(55, 75, 118));
                 canvas.draw_rect(rect)?;
-                let value = browser.form_values.get(control).unwrap_or(&field.value);
-                let value = if field.kind != ControlKind::Text || value.is_empty() {
-                    &field.label
+                let raw = address
+                    .field_value(*control, field.handle)
+                    .or_else(|| browser.form_values.get(control).map(String::as_str))
+                    .unwrap_or(&field.value);
+                let masked;
+                let (shown, placeholder) = if field.kind.is_text() {
+                    if raw.is_empty() {
+                        (field.label.as_str(), true)
+                    } else if field.kind == ControlKind::Password {
+                        masked = "•".repeat(raw.chars().count());
+                        (masked.as_str(), false)
+                    } else {
+                        (raw, false)
+                    }
                 } else {
-                    value
+                    (field.label.as_str(), false)
                 };
-                let label: String = value
+                let label: String = shown
                     .chars()
                     .take((bounds.width / 9 - 1).max(0) as usize)
                     .collect();
@@ -1591,9 +1774,13 @@ fn paint(
                         canvas,
                         fonts.get(14)?,
                         &label,
-                        Color(28, 33, 39),
+                        if placeholder {
+                            Color(110, 120, 134)
+                        } else {
+                            Color(28, 33, 39)
+                        },
                         bounds.x + 5,
-                        y + 6,
+                        y + ((bounds.height - 16) / 2).max(2),
                     )?;
                 }
             }
@@ -1810,7 +1997,8 @@ mod tests {
             std::sync::Arc::new(Sites::default()),
         );
         let blank = remote.page(&mut fonts, 320)?;
-        draw(&mut canvas, &mut fonts, &blank, &remote, 320, 126)?;
+        let address = AddressBar::default();
+        draw(&mut canvas, &mut fonts, &blank, &remote, &address, 320, 126)?;
 
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/pagina-estilizada.html");
@@ -1819,7 +2007,15 @@ mod tests {
         let viewport = 160 - BAR_HEIGHT as u32;
         assert!(page.height > viewport as i32);
 
-        draw(&mut canvas, &mut fonts, &page, &browser, 320, viewport)?;
+        draw(
+            &mut canvas,
+            &mut fonts,
+            &page,
+            &browser,
+            &address,
+            320,
+            viewport,
+        )?;
         let pixel = |canvas: &Canvas<Window>, x, y| {
             canvas.read_pixels(Rect::new(x, y, 1, 1), PixelFormatEnum::RGB24)
         };
@@ -1848,6 +2044,7 @@ mod tests {
             &mut fonts,
             &second_page,
             &browser,
+            &address,
             320,
             viewport,
         )?;

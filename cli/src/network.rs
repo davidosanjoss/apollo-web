@@ -26,7 +26,18 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(4);
+/// Public navigations may cross login domains through several redirects.
+const PUBLIC_NAV_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_REDIRECTS: usize = 4;
+const MAX_PUBLIC_REDIRECTS: usize = 10;
+
+/// Body and metadata for a POST navigation (form submission).
+#[derive(Clone, Debug)]
+pub struct Post {
+    pub body: String,
+    pub content_type: String,
+    pub origin: Option<String>,
+}
 /// `fetch` and `XMLHttpRequest` from scripts.
 const SCRIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_SCRIPT_RESPONSE: usize = 4 * 1024 * 1024;
@@ -44,8 +55,10 @@ const SCRIPT_MIMES: &[&str] = &[
 
 /// What scripts of one origin keep in a workspace: cookies written through
 /// `document.cookie` and `localStorage`. Both live in memory until the
-/// browser closes or the workspace's cookies are cleared, and cookies set by
-/// scripts are never sent to servers.
+/// browser closes or the workspace's cookies are cleared. Cookies set by
+/// scripts are also added to the workspace's first-party cookie jar so
+/// same-origin and first-party requests carry them, while HTTP cookies are
+/// never exposed back to scripts.
 #[derive(Default)]
 struct SiteData {
     cookies: BTreeMap<String, String>,
@@ -60,6 +73,46 @@ impl SiteData {
             .map(|(key, value)| key.len() + value.len())
             .sum()
     }
+}
+
+/// Validates a cookie written through `document.cookie` before storing it
+/// in the first-party jar: strips `HttpOnly`, rejects control characters,
+/// and restricts `Domain` to the page's host or a first-party parent domain.
+fn sanitize_script_cookie(raw: &str, url: &Url) -> Option<String> {
+    if raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts = raw.split(';');
+    let pair = parts.next()?.trim();
+    if pair.is_empty() {
+        return None;
+    }
+    let mut clean = vec![pair.to_owned()];
+    for attribute in parts {
+        let trimmed = attribute.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (key, value) = trimmed.split_once('=').unwrap_or((trimmed, ""));
+        let key = key.trim().to_ascii_lowercase();
+        if key == "httponly" {
+            continue;
+        }
+        if key == "domain" {
+            let domain = value.trim().trim_start_matches('.').to_ascii_lowercase();
+            let host = url.host_str()?.to_ascii_lowercase();
+            if domain.is_empty() || (host != domain && !host.ends_with(&format!(".{domain}"))) {
+                return None;
+            }
+            if let Ok(candidate) = Url::parse(&format!("https://{domain}/"))
+                && shield::third_party(&candidate, url)
+            {
+                return None;
+            }
+        }
+        clean.push(trimmed.to_owned());
+    }
+    Some(clean.join("; "))
 }
 
 /// Request headers scripts may not set, as in browsers, plus cookies.
@@ -170,6 +223,19 @@ impl Mode {
     /// keeps every request on the document origin. The public mode accepts any
     /// public HTTPS origin, which the shield and the cookie policy then filter.
     pub fn subresource(self, base: &Url, target: &str) -> Result<Url, String> {
+        match self {
+            Self::Loopback => self.resolve(base, target),
+            Self::Public => self.parse(
+                base.join(target)
+                    .map_err(|error| error.to_string())?
+                    .as_str(),
+            ),
+        }
+    }
+
+    /// Resolves a redirect or form navigation target. Loopback stays on one
+    /// origin; the public Web may follow HTTPS redirects across public domains.
+    pub fn redirect(self, base: &Url, target: &str) -> Result<Url, String> {
         match self {
             Self::Loopback => self.resolve(base, target),
             Self::Public => self.parse(
@@ -592,11 +658,20 @@ impl Session {
         })
     }
 
-    /// Stores what scripts of `url` wrote, within the per-site budget.
+    /// Stores what scripts of `url` wrote, within the per-site budget, and
+    /// syncs script-set cookies into the workspace's first-party cookie jar.
     pub fn store_script_data(&self, url: &Url, cookies: &[String], storage: &[StorageWrite]) {
         if cookies.is_empty() && storage.is_empty() {
             return;
         }
+        let jar = (!cookies.is_empty())
+            .then(|| {
+                self.connection
+                    .read()
+                    .ok()
+                    .map(|connection| connection.cookies.clone())
+            })
+            .flatten();
         let key = url.origin().ascii_serialization();
         let Ok(mut sites) = self.sites.lock() else {
             return;
@@ -606,19 +681,30 @@ impl Session {
         }
         let site = sites.entry(key).or_default();
         for cookie in cookies {
-            let mut parts = cookie.split(';');
+            let Some(sanitized) = sanitize_script_cookie(cookie, url) else {
+                continue;
+            };
+            let mut parts = sanitized.split(';');
             let pair = parts.next().unwrap_or_default();
             let (name, value) = pair.split_once('=').unwrap_or(("", pair));
             let (name, value) = (name.trim().to_owned(), value.trim().to_owned());
             let expired = parts.any(|attribute| {
                 let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
-                key.trim().eq_ignore_ascii_case("max-age")
-                    && value.trim().parse::<i64>().is_ok_and(|age| age <= 0)
+                let key = key.trim();
+                (key.eq_ignore_ascii_case("max-age")
+                    && value.trim().parse::<i64>().is_ok_and(|age| age <= 0))
+                    || (key.eq_ignore_ascii_case("expires") && value.trim().contains("1970"))
             });
             if expired {
                 site.cookies.remove(&name);
+                if let Some(jar) = &jar {
+                    jar.add_cookie_str(&sanitized, url);
+                }
             } else if site.cookies.len() < MAX_SITE_COOKIES || site.cookies.contains_key(&name) {
                 site.cookies.insert(name, value);
+                if let Some(jar) = &jar {
+                    jar.add_cookie_str(&sanitized, url);
+                }
             }
         }
         for write in storage {
@@ -824,7 +910,18 @@ impl Session {
         Err("Redirecionamentos demais.".into())
     }
 
+    #[cfg(test)]
     pub fn fetch(&self, url: Url, refresh: bool) -> Result<(Url, String), String> {
+        self.fetch_with_post(url, None, refresh)
+    }
+
+    pub fn fetch_with_post(
+        &self,
+        url: Url,
+        mut post: Option<Post>,
+        refresh: bool,
+    ) -> Result<(Url, String), String> {
+        use reqwest::header::{HeaderValue, ORIGIN};
         // Check the cookie jar and issue requests as one operation. A concurrent tab
         // must not turn an anonymous cacheable request into a credentialed request.
         let _navigation = self.navigation.lock().map_err(|error| error.to_string())?;
@@ -837,14 +934,24 @@ impl Session {
         if self.shield.is_some() {
             clean_url(&mut url);
         }
+        let timeout = match self.mode {
+            Mode::Loopback => TIMEOUT,
+            Mode::Public => PUBLIC_NAV_TIMEOUT,
+        };
+        let max_redirects = match self.mode {
+            Mode::Loopback => MAX_REDIRECTS,
+            Mode::Public => MAX_PUBLIC_REDIRECTS,
+        };
         let start = Instant::now();
-        for redirect_count in 0..=MAX_REDIRECTS {
+        for redirect_count in 0..=max_redirects {
             self.blocklist.check(&url)?;
-            let remaining = TIMEOUT.saturating_sub(start.elapsed());
+            let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 return Err("O tempo de navegação expirou.".into());
             }
-            let anonymous = url.query().is_none() && connection.cookies.cookies(&url).is_none();
+            let anonymous = post.is_none()
+                && url.query().is_none()
+                && connection.cookies.cookies(&url).is_none();
             if !refresh
                 && anonymous
                 && let Ok(mut memory) = self.memory.lock()
@@ -871,14 +978,32 @@ impl Session {
                     let _ = cache.remove(url.as_str());
                 }
             }
-            let response = connection
-                .client
-                .get(url.clone())
+            let request = if let Some(submission) = &post {
+                let content_type =
+                    HeaderValue::from_str(&submission.content_type).unwrap_or_else(|_| {
+                        HeaderValue::from_static("application/x-www-form-urlencoded")
+                    });
+                let mut builder = connection
+                    .client
+                    .post(url.clone())
+                    .header(CONTENT_TYPE, content_type)
+                    .body(submission.body.clone());
+                if let Some(origin) = &submission.origin
+                    && let Ok(value) = HeaderValue::from_str(origin)
+                {
+                    builder = builder.header(ORIGIN, value);
+                }
+                builder
+            } else {
+                connection.client.get(url.clone())
+            };
+            let response = request
                 .timeout(remaining)
                 .send()
                 .map_err(|error| error.without_url().to_string())?;
-            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                if redirect_count == MAX_REDIRECTS {
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if redirect_count == max_redirects {
                     return Err("Limite de redirecionamentos atingido.".into());
                 }
                 let location = response
@@ -886,7 +1011,15 @@ impl Session {
                     .get(LOCATION)
                     .and_then(|header| header.to_str().ok())
                     .ok_or("Redirecionamento sem Location válido.")?;
-                url = self.mode.resolve(&url, location)?;
+                let next = self.mode.redirect(&url, location)?;
+                if matches!(status, 301..=303) {
+                    post = None;
+                } else if let Some(submission) = &mut post
+                    && next.origin() != url.origin()
+                {
+                    submission.origin = Some("null".into());
+                }
+                url = next;
                 continue;
             }
             if !response.status().is_success() {
@@ -1095,7 +1228,13 @@ mod tests {
                     }
                 }
                 if let Some(expected) = expected_cookie {
-                    assert_eq!(cookie, expected);
+                    // The order of cookies in the header carries no meaning.
+                    let sorted = |value: &str| {
+                        let mut parts: Vec<String> = value.split("; ").map(str::to_owned).collect();
+                        parts.sort();
+                        parts
+                    };
+                    assert_eq!(sorted(&cookie), sorted(expected));
                 }
                 stream.write_all(&reply).ok();
             }
@@ -1401,6 +1540,7 @@ mod tests {
     fn blocks_links_and_redirects_between_origins() {
         let (url, server) = local_server(vec![("/", b"HTTP/1.1 302 Found\r\nLocation: file:///etc/hosts\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec())]);
         assert!(Mode::Loopback.resolve(&url, "http://127.0.0.2/").is_err());
+        assert!(Mode::Loopback.redirect(&url, "http://127.0.0.2/").is_err());
         assert!(Mode::Loopback.resolve(&url, "https://127.0.0.1/").is_err());
         assert!(
             Mode::Loopback
@@ -1410,6 +1550,159 @@ mod tests {
         assert!(Mode::Loopback.parse("http://192.0.2.1/").is_err());
         assert!(fetch(url).is_err());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn public_mode_allows_cross_domain_redirects_while_enforcing_https_policy() {
+        let mode = Mode::Public;
+        let start = mode.parse("https://login.live.com/oauth20").unwrap();
+        let next = mode
+            .redirect(&start, "https://login.microsoftonline.com/consumers/login")
+            .unwrap();
+        assert_eq!(next.host_str(), Some("login.microsoftonline.com"));
+        assert_eq!(next.path(), "/consumers/login");
+        for forbidden in [
+            "http://login.microsoftonline.com/",
+            "https://login.microsoftonline.com:444/",
+            "https://127.0.0.1/",
+            "https://internal.local/",
+            "https://user@example.com/",
+            "file:///etc/hosts",
+        ] {
+            assert!(mode.redirect(&start, forbidden).is_err(), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn post_navigation_sends_body_and_converts_redirect_to_get() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = Mode::Loopback
+            .parse(&format!("http://{}/", listener.local_addr().unwrap()))
+            .unwrap();
+        let server = thread::spawn(move || {
+            // First request: POST /login -> 302 /done with Set-Cookie
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "POST /login HTTP/1.1\r\n");
+            let mut length = 0usize;
+            let mut content_type = String::new();
+            let mut origin = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    } else if name.eq_ignore_ascii_case("content-type") {
+                        content_type = value.trim().into();
+                    } else if name.eq_ignore_ascii_case("origin") {
+                        origin = value.trim().into();
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(content_type, "application/x-www-form-urlencoded");
+            assert!(origin.starts_with("http://127.0.0.1:"));
+            assert_eq!(body, b"user=alice&pass=secret");
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /done\r\nSet-Cookie: sid=ok; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+
+            // Second request: redirected GET /done carrying the session cookie
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /done HTTP/1.1\r\n");
+            let mut cookie = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("cookie")
+                {
+                    cookie = value.trim().into();
+                }
+            }
+            assert_eq!(cookie, "sid=ok");
+            stream
+                .write_all(&html_response("", "<p>signed in</p>"))
+                .unwrap();
+        });
+        let session = Session::new(None, 0, 0).unwrap();
+        let (final_url, html) = session
+            .fetch_with_post(
+                address.join("/login").unwrap(),
+                Some(Post {
+                    body: "user=alice&pass=secret".into(),
+                    content_type: "application/x-www-form-urlencoded".into(),
+                    origin: Some(address.origin().ascii_serialization()),
+                }),
+                false,
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(final_url.path(), "/done");
+        assert_eq!(html, "<p>signed in</p>");
+    }
+
+    #[test]
+    fn script_cookies_are_sent_first_party_and_cleared_without_exposing_http_cookies() {
+        let (url, server) = scripted_server(vec![
+            (
+                "/step1",
+                Some(""),
+                html_response("Set-Cookie: server_only=secret; Path=/\r\n", "<p>1</p>"),
+            ),
+            (
+                "/step2",
+                Some("server_only=secret; csrf=js_tok"),
+                html_response("", "<p>2</p>"),
+            ),
+            (
+                "/step3",
+                Some("server_only=secret"),
+                html_response("", "<p>3</p>"),
+            ),
+            ("/step4", Some(""), html_response("", "<p>4</p>")),
+        ]);
+        let session = Session::new(None, 0, 0).unwrap();
+        session.fetch(url.join("/step1").unwrap(), false).unwrap();
+        // HTTP cookies stay hidden from scripts.
+        assert_eq!(session.script_data(&url).0, "");
+        // Script sets a cookie -> sent on same-origin requests.
+        session.store_script_data(&url, &["csrf=js_tok; Path=/".into()], &[]);
+        assert_eq!(session.script_data(&url).0, "csrf=js_tok");
+        session.fetch(url.join("/step2").unwrap(), false).unwrap();
+        // Script expires its cookie -> removed from both script data and jar.
+        session.store_script_data(&url, &["csrf=; Path=/; Max-Age=0".into()], &[]);
+        assert_eq!(session.script_data(&url).0, "");
+        session.fetch(url.join("/step3").unwrap(), false).unwrap();
+        // F11 / clear_cookies wipes both HTTP and script cookies.
+        session.clear_cookies().unwrap();
+        session.fetch(url.join("/step4").unwrap(), false).unwrap();
+        server.join().unwrap();
+
+        // Cross-site domain attributes are rejected by sanitize_script_cookie.
+        let live = Url::parse("https://login.live.com/oauth").unwrap();
+        assert!(sanitize_script_cookie("a=1; Domain=.live.com; Path=/", &live).is_some());
+        assert!(sanitize_script_cookie("a=1; Domain=evil.com; Path=/", &live).is_none());
+        assert!(sanitize_script_cookie("a=1; Domain=.com; Path=/", &live).is_none());
+        assert_eq!(
+            sanitize_script_cookie("a=1; HttpOnly; Path=/", &live).as_deref(),
+            Some("a=1; Path=/")
+        );
     }
 
     #[test]

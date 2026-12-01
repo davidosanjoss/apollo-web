@@ -7,16 +7,17 @@ use apollo_engine::{Node, layout::svg};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     io::{Cursor, Read},
     sync::{
-        Mutex,
+        Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 pub const MAX_WIRE: u64 = 48 * 1024 * 1024;
-const MAX_CSS: usize = 128 * 1024;
+const MAX_CSS: usize = 512 * 1024;
 /// Bytes per external script and for all scripts of one document.
 pub const MAX_SCRIPT: usize = 4 * 1024 * 1024;
 pub const SCRIPT_BUDGET: usize = 16 * 1024 * 1024;
@@ -73,10 +74,18 @@ pub fn fetch(
     references: Vec<Resource>,
     protect: bool,
 ) -> (Vec<Fetched>, Blocked) {
+    struct Queue {
+        pending: VecDeque<(usize, Resource, Url)>,
+        other_budget: usize,
+        other_in_flight: usize,
+        script_budget: usize,
+        script_in_flight: usize,
+    }
+
     let mut blocked = Blocked::default();
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let mut jobs = Vec::new();
-    for resource in references.into_iter().take(MAX_RESOURCES) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut pending = VecDeque::new();
+    for (index, resource) in references.into_iter().take(MAX_RESOURCES).enumerate() {
         let Ok(url) = session.mode().subresource(base, &resource.href) else {
             continue;
         };
@@ -84,58 +93,98 @@ pub fn fetch(
             blocked.add(category);
             continue;
         }
-        jobs.push((resource, url));
+        pending.push_back((index, resource, url));
     }
-    let next = AtomicUsize::new(0);
-    // Remaining bytes for all resources and for scripts.
-    let budgets = Mutex::new((BATCH_BUDGET, SCRIPT_BUDGET));
+    let workers = WORKERS.min(pending.len());
+    // Scripts draw on their own budget, so large bundles reserved in flight do
+    // not crowd out images and CSS. When a budget is temporarily tied up in
+    // flight, workers pick another kind or wait for unused bytes to come back
+    // instead of dropping later scripts.
+    let queue = Mutex::new(Queue {
+        pending,
+        other_budget: BATCH_BUDGET,
+        other_in_flight: 0,
+        script_budget: SCRIPT_BUDGET,
+        script_in_flight: 0,
+    });
+    let notify = Condvar::new();
     let results = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..WORKERS.min(jobs.len()) {
+        for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((resource, url)) = jobs.get(index) else {
-                        break;
-                    };
-                    if deadline <= Instant::now() {
-                        break;
-                    }
-                    // Scripts draw on their own budget, so large bundles
-                    // reserved in flight do not crowd out images and CSS.
-                    let reserve = |(total, scripts): &mut (usize, usize)| {
-                        let budget = if resource.kind == ResourceKind::Script {
-                            scripts
-                        } else {
-                            total
+                    let (index, resource, url, limit) = {
+                        let Ok(mut state) = queue.lock() else {
+                            return;
                         };
-                        let limit = (*budget).min(match resource.kind {
-                            ResourceKind::Css => MAX_CSS,
-                            ResourceKind::Image => MAX_IMAGE,
-                            ResourceKind::Script => MAX_SCRIPT,
-                        });
-                        *budget -= limit;
-                        limit
+                        loop {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() || state.pending.is_empty() {
+                                return;
+                            }
+                            let ready = state.pending.iter().position(|(_, res, _)| {
+                                if res.kind == ResourceKind::Script {
+                                    state.script_budget > 0
+                                } else {
+                                    state.other_budget > 0
+                                }
+                            });
+                            if let Some(position) = ready {
+                                let (index, resource, url) =
+                                    state.pending.remove(position).expect("queued job");
+                                let limit = if resource.kind == ResourceKind::Script {
+                                    let limit = state.script_budget.min(MAX_SCRIPT);
+                                    state.script_budget -= limit;
+                                    state.script_in_flight += 1;
+                                    limit
+                                } else {
+                                    let cap = match resource.kind {
+                                        ResourceKind::Css => MAX_CSS,
+                                        ResourceKind::Image => MAX_IMAGE,
+                                        ResourceKind::Script => unreachable!(),
+                                    };
+                                    let limit = state.other_budget.min(cap);
+                                    state.other_budget -= limit;
+                                    state.other_in_flight += 1;
+                                    limit
+                                };
+                                break (index, resource, url, limit);
+                            }
+                            let wait_script = state.script_in_flight > 0
+                                && state
+                                    .pending
+                                    .iter()
+                                    .any(|(_, res, _)| res.kind == ResourceKind::Script);
+                            let wait_other = state.other_in_flight > 0
+                                && state
+                                    .pending
+                                    .iter()
+                                    .any(|(_, res, _)| res.kind != ResourceKind::Script);
+                            if !wait_script && !wait_other {
+                                return;
+                            }
+                            let Ok((guard, _)) = notify.wait_timeout(state, remaining) else {
+                                return;
+                            };
+                            state = guard;
+                        }
                     };
-                    let Ok(limit) = budgets.lock().map(|mut budgets| reserve(&mut budgets)) else {
-                        break;
-                    };
-                    if limit == 0 {
-                        continue;
-                    }
                     let body = session
-                        .resource(base, url.clone(), resource.kind, deadline, limit, protect)
+                        .resource(base, url, resource.kind, deadline, limit, protect)
                         .ok();
                     let unused = limit - body.as_ref().map_or(0, Vec::len);
-                    if let Ok(mut budgets) = budgets.lock() {
+                    if let Ok(mut state) = queue.lock() {
                         if resource.kind == ResourceKind::Script {
-                            budgets.1 += unused;
+                            state.script_budget += unused;
+                            state.script_in_flight -= 1;
                         } else {
-                            budgets.0 += unused;
+                            state.other_budget += unused;
+                            state.other_in_flight -= 1;
                         }
+                        notify.notify_all();
                     }
                     if let (Some(body), Ok(mut results)) = (body, results.lock()) {
-                        results.push((index, body));
+                        results.push((index, Fetched { resource, body }));
                     }
                 }
             });
@@ -143,19 +192,7 @@ pub fn fetch(
     });
     let mut results = results.into_inner().unwrap_or_default();
     results.sort_unstable_by_key(|(index, _)| *index);
-    let mut jobs: Vec<_> = jobs
-        .into_iter()
-        .map(|(resource, _)| Some(resource))
-        .collect();
-    let fetched = results
-        .into_iter()
-        .filter_map(|(index, body)| {
-            Some(Fetched {
-                resource: jobs[index].take()?,
-                body,
-            })
-        })
-        .collect();
+    let fetched = results.into_iter().map(|(_, item)| item).collect();
     (fetched, blocked)
 }
 
@@ -732,5 +769,53 @@ mod tests {
         assert!(large.width as usize * large.height as usize <= MAX_IMAGE_PIXELS);
         assert_eq!(large.width / large.height, 2);
         assert!(large.rgba.iter().all(|&value| value == 128));
+    }
+
+    #[test]
+    fn concurrent_script_fetches_wait_for_in_flight_budget_instead_of_dropping() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::{Ipv4Addr, TcpListener},
+            thread,
+        };
+        const COUNT: usize = 8;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let base = crate::network::Mode::Loopback
+            .parse(&format!("http://{}/", listener.local_addr().unwrap()))
+            .unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..COUNT {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                let body = format!("/*{path}*/");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let session = crate::network::Session::new(None, 0, 0).unwrap();
+        let refs: Vec<Resource> = (0..COUNT)
+            .map(|i| Resource {
+                kind: ResourceKind::Script,
+                href: format!("/chunk-{i}.js"),
+            })
+            .collect();
+        let (fetched, _) = fetch(&session, &base, refs, true);
+        server.join().unwrap();
+        assert_eq!(fetched.len(), COUNT);
+        for (i, item) in fetched.iter().enumerate() {
+            assert_eq!(item.resource.href, format!("/chunk-{i}.js"));
+        }
     }
 }

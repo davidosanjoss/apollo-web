@@ -48,10 +48,10 @@ impl Side {
     const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
     fn parse(name: &str) -> Option<Self> {
         match name {
-            "top" => Some(Self::Top),
-            "right" => Some(Self::Right),
-            "bottom" => Some(Self::Bottom),
-            "left" => Some(Self::Left),
+            "top" | "block-start" => Some(Self::Top),
+            "right" | "inline-end" => Some(Self::Right),
+            "bottom" | "block-end" => Some(Self::Bottom),
+            "left" | "inline-start" => Some(Self::Left),
             _ => None,
         }
     }
@@ -443,9 +443,10 @@ impl Stylesheet {
         external: &HashMap<String, String>,
         hidden: &[String],
         viewport: i32,
+        scripting: bool,
     ) -> Self {
         let mut source = Source::default();
-        collect(nodes, external, viewport, &mut source);
+        collect(nodes, external, viewport, scripting, &mut source);
         let mut sheet = Self {
             viewport,
             ..Self::default()
@@ -584,7 +585,15 @@ impl Stylesheet {
     }
 }
 
-fn collect(nodes: &[Node], external: &HashMap<String, String>, viewport: i32, source: &mut Source) {
+/// Stylesheets in document order. With scripting, `<noscript>` content is
+/// inert, as in browsers: pages put `body { opacity: 0 }` there.
+fn collect(
+    nodes: &[Node],
+    external: &HashMap<String, String>,
+    viewport: i32,
+    scripting: bool,
+    source: &mut Source,
+) {
     for node in nodes {
         if let Node::Element {
             name,
@@ -606,7 +615,8 @@ fn collect(nodes: &[Node], external: &HashMap<String, String>, viewport: i32, so
                     }
                 }
                 "template" | "script" | "style" => {}
-                _ => collect(children, external, viewport, source),
+                "noscript" if scripting => {}
+                _ => collect(children, external, viewport, scripting, source),
             }
         }
     }
@@ -916,6 +926,23 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
         "top" | "right" | "bottom" | "left" => {
             Property::Inset(Side::parse(name)?, inset(value, viewport)?)
         }
+        _ if let Some(side) = name.strip_prefix("inset-").and_then(Side::parse) => {
+            Property::Inset(side, inset(value, viewport)?)
+        }
+        "inset-inline" | "inset-block" => {
+            let [start, end] = pair_shorthand(value, |value| inset(value, viewport))?;
+            let (first, second) = if name == "inset-inline" {
+                (Side::Left, Side::Right)
+            } else {
+                (Side::Top, Side::Bottom)
+            };
+            return Some([
+                Some(Property::Inset(first, start)),
+                Some(Property::Inset(second, end)),
+                None,
+                None,
+            ]);
+        }
         "inset" => {
             let sides = shorthand(value, |value| inset(value, viewport))?;
             return Some(std::array::from_fn(|i| {
@@ -1127,6 +1154,34 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
                 Some(Property::Padding(Side::ALL[i], sides[i]))
             }));
         }
+        "margin-inline" | "margin-block" => {
+            let [start, end] = pair_shorthand(value, |value| margin(value, viewport))?;
+            let (first, second) = if name == "margin-inline" {
+                (Side::Left, Side::Right)
+            } else {
+                (Side::Top, Side::Bottom)
+            };
+            return Some([
+                Some(Property::Margin(first, start)),
+                Some(Property::Margin(second, end)),
+                None,
+                None,
+            ]);
+        }
+        "padding-inline" | "padding-block" => {
+            let [start, end] = pair_shorthand(value, |value| px(value, 0, 256))?;
+            let (first, second) = if name == "padding-inline" {
+                (Side::Left, Side::Right)
+            } else {
+                (Side::Top, Side::Bottom)
+            };
+            return Some([
+                Some(Property::Padding(first, start)),
+                Some(Property::Padding(second, end)),
+                None,
+                None,
+            ]);
+        }
         _ if let Some(side) = name.strip_prefix("margin-").and_then(Side::parse) => {
             Property::Margin(side, margin(value, viewport)?)
         }
@@ -1136,6 +1191,16 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
         _ => return None,
     };
     Some([Some(property), None, None, None])
+}
+
+fn pair_shorthand<T: Copy>(value: &str, parse: impl Fn(&str) -> Option<T>) -> Option<[T; 2]> {
+    let mut parts = value.split_ascii_whitespace();
+    let start = parse(parts.next()?)?;
+    let end = match parts.next() {
+        Some(value) => parse(value)?,
+        None => start,
+    };
+    parts.next().is_none().then_some([start, end])
 }
 
 fn shorthand<T: Copy>(value: &str, parse: impl Fn(&str) -> Option<T>) -> Option<[T; 4]> {
@@ -1638,7 +1703,7 @@ mod tests {
 
     fn sheet(css: &str, viewport: i32) -> Stylesheet {
         let nodes = crate::parse(&format!("<style>{css}</style>")).unwrap();
-        Stylesheet::from_document(&nodes, &HashMap::new(), &[], viewport)
+        Stylesheet::from_document(&nodes, &HashMap::new(), &[], viewport, false)
     }
 
     fn style(sheet: &Stylesheet, name: &str, class: &str) -> Style {
@@ -1810,5 +1875,26 @@ mod tests {
         assert_eq!(style(&sheet, "span", "x").padding, [2; 4]);
         assert_eq!(style(&sheet, "span", "y x").padding, [4; 4]);
         assert_eq!(style(&sheet, "span", "").margin, [Some(3); 4]);
+    }
+
+    #[test]
+    fn logical_properties_and_escaped_class_selectors_match() {
+        let css = r"
+            .drawer { position: fixed; inset-inline-start: -280px; inset-block: 10px 20px; padding-inline: 4px 8px; margin-block-start: 6px; }
+            .rOeITkjXmih5b-CVntJQQw\=\= { color: red; }
+            .md\:flex { display: flex; }
+        ";
+        let sheet = sheet(css, 800);
+        let drawer = style(&sheet, "div", "drawer");
+        assert_eq!(drawer.inset[Side::Left as usize], Some(Width::Pixels(-280)));
+        assert_eq!(drawer.inset[Side::Top as usize], Some(Width::Pixels(10)));
+        assert_eq!(drawer.inset[Side::Bottom as usize], Some(Width::Pixels(20)));
+        assert_eq!(drawer.padding, [0, 8, 0, 4]);
+        assert_eq!(drawer.margin[Side::Top as usize], Some(6));
+        assert_eq!(
+            style(&sheet, "div", "rOeITkjXmih5b-CVntJQQw==").color,
+            Color(255, 0, 0)
+        );
+        assert!(style(&sheet, "div", "md:flex").display == Display::Flex);
     }
 }
