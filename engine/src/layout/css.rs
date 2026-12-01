@@ -10,12 +10,15 @@ use selector::{Key, Selector};
 
 /// Selectors kept after parsing; large news portals ship a few thousand.
 const MAX_RULES: usize = 8192;
-const PROPERTY_COUNT: usize = 58;
+const PROPERTY_COUNT: usize = 59;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Width {
     Pixels(i32),
     Percent(i32),
+    /// `calc()` of percentages and lengths: hundredths of a percent plus
+    /// pixels, as in `calc(50% - 20px)`.
+    Calc(i32, i32),
 }
 
 impl Width {
@@ -24,6 +27,10 @@ impl Width {
             Self::Pixels(value) => value,
             Self::Percent(value) => {
                 (i64::from(available) * i64::from(value) / 100).min(8192) as i32
+            }
+            Self::Calc(hundredths, pixels) => {
+                (i64::from(available) * i64::from(hundredths) / 10_000 + i64::from(pixels))
+                    .clamp(0, 8192) as i32
             }
         }
     }
@@ -128,6 +135,8 @@ pub(super) struct Style {
     pub(super) height: Option<i32>,
     pub(super) border_box: bool,
     pub(super) flex_column: bool,
+    /// `flex-wrap: wrap`: row items that do not fit start a new line.
+    pub(super) flex_wrap: bool,
     pub(super) gap: i32,
     pub(super) flex_grow: i32,
     pub(super) zero_basis: bool,
@@ -200,6 +209,7 @@ impl Default for Style {
             height: None,
             border_box: false,
             flex_column: false,
+            flex_wrap: false,
             gap: 0,
             flex_grow: 0,
             zero_basis: false,
@@ -245,6 +255,7 @@ enum Property {
     Height(Option<i32>),
     BoxSizing(bool),
     FlexColumn(bool),
+    FlexWrap(bool),
     Gap(i32),
     FlexGrow(i32),
     ZeroBasis(bool),
@@ -325,6 +336,7 @@ impl Property {
             Self::MaskImage(_) => 55,
             Self::MaskFit(_) => 56,
             Self::MaskPlace(_) => 57,
+            Self::FlexWrap(_) => 58,
         }
     }
 
@@ -341,6 +353,7 @@ impl Property {
             Self::Height(value) => style.height = value,
             Self::BoxSizing(value) => style.border_box = value,
             Self::FlexColumn(value) => style.flex_column = value,
+            Self::FlexWrap(value) => style.flex_wrap = value,
             Self::Gap(value) => style.gap = value,
             Self::FlexGrow(value) => style.flex_grow = value,
             Self::ZeroBasis(value) => style.zero_basis = value,
@@ -401,6 +414,8 @@ pub(super) struct Stylesheet {
     /// With scripts, fixed elements are laid out against the viewport.
     /// Without them, fixed overlays never open, so they are removed.
     pub(super) keep_fixed: bool,
+    /// Layout width, for `vw` in `style` attributes.
+    viewport: i32,
 }
 
 /// Raw rules in source order, before custom properties are substituted.
@@ -419,7 +434,10 @@ impl Stylesheet {
     ) -> Self {
         let mut source = Source::default();
         collect(nodes, external, viewport, &mut source);
-        let mut sheet = Self::default();
+        let mut sheet = Self {
+            viewport,
+            ..Self::default()
+        };
         for (selectors, body) in &source.rules {
             let body = substitute(body, &source.variables);
             let mut properties = [None; PROPERTY_COUNT];
@@ -536,7 +554,7 @@ impl Stylesheet {
             }
         }
         if let Some(source) = attr(attrs, "style") {
-            for property in declarations(source, 0) {
+            for property in declarations(source, self.viewport) {
                 property.apply(&mut style);
             }
         }
@@ -1056,6 +1074,19 @@ fn declaration(name: &str, value: &str, viewport: i32) -> Option<[Option<Propert
         }
         "flex-grow" => Property::FlexGrow(growth(value)?),
         "column-gap" | "grid-column-gap" => Property::Gap(px(value, 0, 256)?),
+        "flex-wrap" => Property::FlexWrap(value.starts_with("wrap")),
+        "flex-flow" => {
+            let words: Vec<&str> = value.split_ascii_whitespace().collect();
+            let column = words
+                .iter()
+                .find(|word| word.starts_with("row") || word.starts_with("column"))
+                .map(|word| Property::FlexColumn(word.starts_with("column")));
+            let wrap = words
+                .iter()
+                .find(|word| word.starts_with("wrap") || **word == "nowrap")
+                .map(|word| Property::FlexWrap(word.starts_with("wrap")));
+            return Some([column, wrap, None, None]);
+        }
         "flex-direction" if value.starts_with("row") => Property::FlexColumn(false),
         "flex-direction" if value.starts_with("column") => Property::FlexColumn(true),
         "width" if value == "auto" => Property::Width(None),
@@ -1196,6 +1227,12 @@ fn growth(value: &str) -> Option<i32> {
 }
 
 fn width(value: &str, viewport: i32) -> Option<Width> {
+    if let Some(expression) = value
+        .strip_prefix("calc(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return calc(expression, viewport);
+    }
     if let Some(value) = value.strip_suffix('%') {
         let percent: f32 = value.parse().ok()?;
         (0.0..=1000.0)
@@ -1206,6 +1243,35 @@ fn width(value: &str, viewport: i32) -> Option<Width> {
             .filter(|number| (0..=8192).contains(number))
             .map(Width::Pixels)
     }
+}
+
+/// `calc()` with a sum of percentages and lengths, the form layouts use to
+/// subtract gutters. Products, quotients and nested functions are not read.
+fn calc(expression: &str, viewport: i32) -> Option<Width> {
+    let (mut hundredths, mut pixels) = (0f32, 0i32);
+    let mut sign = 1.0f32;
+    let mut expect_term = true;
+    for word in expression.split_ascii_whitespace() {
+        match word {
+            "+" | "-" if !expect_term => {
+                sign = if word == "-" { -1.0 } else { 1.0 };
+                expect_term = true;
+            }
+            _ if expect_term => {
+                if let Some(percent) = word.strip_suffix('%') {
+                    let percent: f32 = percent.parse().ok()?;
+                    hundredths += sign * percent * 100.0;
+                } else {
+                    let length = length(word, viewport, 16)?;
+                    pixels += if sign < 0.0 { -length } else { length };
+                }
+                expect_term = false;
+            }
+            _ => return None,
+        }
+    }
+    (!expect_term && (-100_000.0..=100_000.0).contains(&hundredths) && pixels.abs() <= 8192)
+        .then_some(Width::Calc(hundredths.round() as i32, pixels))
 }
 
 /// Converts a CSS length to pixels. `em` uses `font` as its base, `rem`
@@ -1551,6 +1617,22 @@ mod tests {
             before: Before::Unknown,
         };
         sheet.style(element, &[], Style::default())
+    }
+
+    #[test]
+    fn calc_sums_percentages_and_lengths() {
+        assert_eq!(width("calc(50% - 20px)", 800), Some(Width::Calc(5000, -20)));
+        assert_eq!(Width::Calc(5000, -20).resolve(840), 400);
+        assert_eq!(
+            width("calc(100% - 2rem + 4px)", 800),
+            Some(Width::Calc(10000, -28))
+        );
+        assert_eq!(
+            width("calc(33.333% - 10px)", 800).map(|w| w.resolve(300)),
+            Some(89)
+        );
+        assert_eq!(width("calc(50% * 2)", 800), None);
+        assert_eq!(width("calc(50% -)", 800), None);
     }
 
     #[test]

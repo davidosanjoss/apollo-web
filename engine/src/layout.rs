@@ -7,13 +7,16 @@ pub mod query;
 pub mod svg;
 use forms::{Control, ControlKind, Form, MAX_CONTROLS};
 
-#[cfg(feature = "serde")]
 use assets::{Assets, Bitmap};
 
 use crate::{Node, html_space};
 use css::{Align, Before, Display, Element, Position, Style, Stylesheet, grid};
 
 pub const MAX_SCRIPT_TIMER_DELAY_MS: u32 = 60_000;
+
+/// A row item: its node, whether it is the first child, its flex basis,
+/// its `flex-grow`, and whether it has an explicit width.
+type FlexItem<'nodes> = (&'nodes Node, bool, i32, i32, bool);
 
 const MAX_LAYOUT_EXTENT: i32 = 128 * 1024 * 1024;
 
@@ -1056,8 +1059,6 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
         if count == 0 {
             return;
         }
-        let top = self.y;
-        let mut bottom = top;
         let gap = if style.flex_column {
             style.row_gap.unwrap_or(style.gap)
         } else if count == 1 {
@@ -1071,6 +1072,77 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             self.clipped_row(nodes, items, style, link, line, gap);
             return;
         }
+        if style.flex_column {
+            for (index, (node, first_child, ..)) in items.into_iter().enumerate() {
+                if index != 0 {
+                    self.advance(gap);
+                }
+                let mut item = Line::new(line.left, line.right);
+                self.preceding = Some(preceding(nodes, node));
+                self.items(
+                    std::slice::from_ref(node),
+                    style,
+                    link,
+                    &mut item,
+                    first_child,
+                    false,
+                );
+                self.preceding = None;
+                self.finish_line(&mut item);
+            }
+            return;
+        }
+        if !style.flex_wrap || total <= fits {
+            self.flex_line(nodes, items, style, link, line, gap);
+            return;
+        }
+        // `flex-wrap`: fill each line with the items whose bases fit, at
+        // least one, then lay that line out on its own.
+        let row_gap = style.row_gap.unwrap_or(0);
+        let column_gap = style.gap;
+        let mut items = items.into_iter().peekable();
+        let mut first_line = true;
+        while items.peek().is_some() {
+            let mut chunk = Vec::new();
+            let mut used = 0;
+            while let Some(item) = items.peek() {
+                let extra = if chunk.is_empty() { 0 } else { column_gap };
+                if !chunk.is_empty() && used + extra + item.2 > available {
+                    break;
+                }
+                used += extra + item.2;
+                chunk.push(items.next().expect("peeked item"));
+            }
+            if !first_line {
+                self.advance(row_gap);
+            }
+            first_line = false;
+            let gap = if chunk.len() > 1 {
+                column_gap.min(available / (chunk.len() as i32 - 1))
+            } else {
+                column_gap
+            };
+            self.flex_line(nodes, chunk, style, link, line, gap);
+        }
+    }
+
+    /// Lays out one line of row items side by side: bases shrink to fit,
+    /// or grow by `flex-grow` into the free space.
+    fn flex_line(
+        &mut self,
+        nodes: &'nodes [Node],
+        items: Vec<FlexItem<'nodes>>,
+        style: Style,
+        link: Option<usize>,
+        line: &mut Line,
+        gap: i32,
+    ) {
+        let count = items.len() as i32;
+        let available = (line.right - line.left).max(0);
+        let fits = i64::from((available - gap * (count - 1)).max(0));
+        let total = items.iter().map(|item| i64::from(item.2)).sum::<i64>();
+        let top = self.y;
+        let mut bottom = top;
         let growth = items.iter().map(|item| i64::from(item.3)).sum::<i64>();
         let mut basis_used = 0i64;
         let mut growth_used = 0i64;
@@ -1084,19 +1156,12 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
             }
         };
         for (index, (node, first_child, basis, grow, _)) in items.into_iter().enumerate() {
-            let mut item = if style.flex_column {
-                if index != 0 {
-                    self.advance(gap);
-                }
-                Line::new(line.left, line.right)
-            } else {
-                self.y = top;
-                let start = line.left + gap * index as i32;
-                let left = start + offset(basis_used, growth_used);
-                basis_used += i64::from(basis);
-                growth_used += i64::from(grow);
-                Line::new(left, start + offset(basis_used, growth_used))
-            };
+            self.y = top;
+            let start = line.left + gap * index as i32;
+            let left = start + offset(basis_used, growth_used);
+            basis_used += i64::from(basis);
+            growth_used += i64::from(grow);
+            let mut item = Line::new(left, start + offset(basis_used, growth_used));
             self.preceding = Some(preceding(nodes, node));
             self.items(
                 std::slice::from_ref(node),
@@ -1104,7 +1169,7 @@ impl<'nodes, F: FnMut(&str, u16, Face) -> i32> Layout<'_, 'nodes, F> {
                 link,
                 &mut item,
                 first_child,
-                !style.flex_column,
+                true,
             );
             self.preceding = None;
             self.finish_line(&mut item);
@@ -2031,6 +2096,60 @@ mod tests {
         assert_eq!((text.x, text.y), (1, 3));
         // 20 px content + 1 px padding on each side, then the 2 px right border.
         assert!(red.iter().any(|side| side.x == 22 && side.width == 2));
+    }
+
+    #[test]
+    fn style_attributes_resolve_viewport_units_and_calc() {
+        let page = page(
+            "<div style='width: calc(50vw - 10px); height: 10px; background: red'></div>",
+            300,
+        );
+        assert!(page.commands.iter().any(|command| matches!(
+            command,
+            Paint::Fill(bounds, Color(255, 0, 0)) if bounds.width == 140
+        )));
+    }
+
+    #[test]
+    fn wrapping_rows_move_items_that_do_not_fit_to_a_new_line() {
+        let page = page(
+            "<div style='display:flex;flex-wrap:wrap;column-gap:10px;row-gap:4px;width:100px'>\
+             <div style='width:60px;height:10px;background:red'></div>\
+             <div style='width:60px;height:10px;background:red'></div>\
+             <div style='width:30px;height:10px;background:red'></div></div>",
+            300,
+        );
+        let boxes: Vec<Rect> = page
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Paint::Fill(bounds, Color(255, 0, 0)) => Some(*bounds),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 60,
+                    height: 10
+                },
+                Rect {
+                    x: 0,
+                    y: 14,
+                    width: 60,
+                    height: 10
+                },
+                Rect {
+                    x: 70,
+                    y: 14,
+                    width: 30,
+                    height: 10
+                },
+            ]
+        );
     }
 
     #[test]
