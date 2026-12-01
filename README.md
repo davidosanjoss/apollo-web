@@ -109,7 +109,7 @@ Os timers rodam só na aba ativa, no máximo dez vezes por segundo, e `requestAn
 
 A [demonstração de seletores e módulos](fixtures/javascript-modules.html) encontra um elemento sem ID e muda sua classe e texto usando um módulo importado, e a [demonstração de temporizadores](fixtures/javascript-timers.html) usa `setTimeout` e `clearTimeout`. Abra-as com `window-js http://127.0.0.1:8765/javascript-modules.html` e `window-js http://127.0.0.1:8765/javascript-timers.html`.
 
-Ficam de fora: `iframe` com conteúdo, Workers, WebSocket, `canvas`, áudio e vídeo, `XMLHttpRequest` síncrono, Shadow DOM, edição de texto por script e animações CSS. O QuickJS é um interpretador, mais lento que os motores de Chrome e Firefox em páginas com muito código.
+Ficam de fora: conteúdo de `iframe` (o frame existe para os scripts, mas nunca carrega), Workers, WebSocket, `canvas`, áudio e vídeo, `XMLHttpRequest` síncrono, Shadow DOM, edição de texto por script e animações CSS. O QuickJS é um interpretador, mais lento que os motores de Chrome e Firefox em páginas com muito código.
 
 ## Escudo de anúncios e rastreadores
 

@@ -154,6 +154,14 @@
         constructor(type, init = {}) { super(type, init); this.persisted = false; }
     }
 
+    // Called without a receiver, as `const add = addEventListener; add(...)`
+    // does, the methods act on the window, like the global object's own.
+    function receiver(target) {
+        if (target == null) return global;
+        if (typeof target !== "object" && typeof target !== "function") throw new TypeError("EventTarget inválido.");
+        return target;
+    }
+
     function listenersOf(target, create) {
         let map = listenerMaps.get(target);
         if (!map && create) {
@@ -170,7 +178,8 @@
             const once = Boolean(options && typeof options === "object" && options.once);
             const signal = options && typeof options === "object" ? options.signal : undefined;
             if (signal && signal.aborted) return;
-            const map = listenersOf(this, true);
+            const target = receiver(this);
+            const map = listenersOf(target, true);
             const key = String(type);
             const list = map.get(key) ?? [];
             if (list.some((entry) => entry.listener === listener && entry.capture === capture)) return;
@@ -178,11 +187,11 @@
             const entry = { listener, capture, once, removed: false };
             list.push(entry);
             map.set(key, list);
-            if (signal) signal.addEventListener("abort", () => this.removeEventListener(type, listener, { capture }));
+            if (signal) signal.addEventListener("abort", () => target.removeEventListener(type, listener, { capture }));
         }
         removeEventListener(type, listener, options) {
             const capture = typeof options === "boolean" ? options : Boolean(options && options.capture);
-            const map = listenersOf(this, false);
+            const map = listenersOf(receiver(this), false);
             const list = map?.get(String(type));
             if (!list) return;
             const index = list.findIndex((entry) => entry.listener === listener && entry.capture === capture);
@@ -193,7 +202,8 @@
         }
         dispatchEvent(event) {
             if (!(event instanceof Event)) throw new TypeError("dispatchEvent requer um Event.");
-            return dispatchOn(this, event, pathOf(this));
+            const target = receiver(this);
+            return dispatchOn(target, event, pathOf(target));
         }
     }
 
@@ -528,6 +538,7 @@
                 else startScript(element);
             } else if (name === "img") loadImage(element);
             else if (name === "link") loadStylesheet(element);
+            else if (name === "iframe" && !parsed) setTimeout(() => element.isConnected && element.dispatchEvent(new Event("load")), 0);
         }
     }
 
@@ -1077,8 +1088,36 @@
     });
     elementClass("HTMLStyleElement", ["style"], [["media"], ["type"]], { get sheet() { return null; } });
     elementClass("HTMLMetaElement", ["meta"], [["name"], ["content"], ["httpEquiv", "http-equiv"], ["charset"]]);
+    // Frames never load: each behaves like a cross-origin frame whose page
+    // stays out of reach. Its window takes messages and drops them, and its
+    // document is null, so login and ad libraries carry on without it.
+    const frameWindows = new WeakMap();
+    function frameWindow(element) {
+        let proxy = frameWindows.get(element);
+        if (!proxy) {
+            proxy = Object.freeze({
+                postMessage() {},
+                addEventListener() {},
+                removeEventListener() {},
+                focus() {},
+                blur() {},
+                close() {},
+                get closed() { return !element.isConnected; },
+                get parent() { return window; },
+                get top() { return window; },
+                get opener() { return null; },
+                get frames() { return proxy; },
+                get self() { return proxy; },
+                get window() { return proxy; },
+                length: 0,
+                location: Object.freeze({ href: "about:blank", replace() {}, assign() {} }),
+            });
+            frameWindows.set(element, proxy);
+        }
+        return proxy;
+    }
     elementClass("HTMLIFrameElement", ["iframe"], [["src", "src", "url"], ["name"], ["width"], ["height"], ["allow"], ["loading"], ["sandbox"], ["srcdoc"]], {
-        get contentWindow() { return null; },
+        get contentWindow() { return this.isConnected ? frameWindow(this) : null; },
         get contentDocument() { return null; },
     });
     const formValue = {
@@ -2216,43 +2255,60 @@
         width: 1920, height: 1080, availWidth: 1920, availHeight: 1080, colorDepth: 24, pixelDepth: 24,
         orientation: { type: "landscape-primary", angle: 0, addEventListener() {}, removeEventListener() {} },
     };
+    // Random bytes and digests come from Rust: operating system entropy
+    // and the SHA family, since pages build login nonces with them.
+    function bytesOf(data) {
+        if (data instanceof ArrayBuffer) return new Uint8Array(data);
+        if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        throw new TypeError("Dados devem ser ArrayBuffer ou uma view.");
+    }
+    function toHex(bytes) {
+        let hex = "";
+        for (const byte of bytes) hex += (byte < 16 ? "0" : "") + byte.toString(16);
+        return hex;
+    }
+    function fromHex(hex) {
+        const bytes = new Uint8Array(hex.length / 2);
+        for (let index = 0; index < bytes.length; index++) bytes[index] = parseInt(hex.substr(index * 2, 2), 16);
+        return bytes;
+    }
     const crypto = {
         getRandomValues(array) {
-            for (let index = 0; index < array.length; index++) array[index] = Math.floor(Math.random() * 2 ** (8 * (array.BYTES_PER_ELEMENT ?? 1)));
+            if (!ArrayBuffer.isView(array) || array instanceof Float32Array || array instanceof Float64Array || array instanceof DataView) {
+                throw new DOMException("Tipo de array não aceito.", "TypeMismatchError");
+            }
+            if (array.byteLength > 65536) throw new DOMException("Mais de 65536 bytes pedidos.", "QuotaExceededError");
+            new Uint8Array(array.buffer, array.byteOffset, array.byteLength).set(fromHex(native.random(array.byteLength)));
             return array;
         },
         randomUUID() {
-            const hex = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-            return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20)}`;
+            const bytes = fromHex(native.random(16));
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            const hex = toHex(bytes);
+            return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
         },
-        subtle: {},
+        subtle: {
+            digest(algorithm, data) {
+                const name = typeof algorithm === "string" ? algorithm : algorithm?.name;
+                try {
+                    const hex = native.digest(String(name), toHex(bytesOf(data)));
+                    if (hex == null) return NativePromise.reject(new DOMException("Algoritmo não suportado.", "NotSupportedError"));
+                    return NativePromise.resolve(fromHex(hex).buffer);
+                } catch (error) {
+                    return NativePromise.reject(error);
+                }
+            },
+        },
     };
-    const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     function btoa(value) {
-        const text = String(value);
-        let output = "";
-        for (let index = 0; index < text.length; index += 3) {
-            const codes = [text.charCodeAt(index), text.charCodeAt(index + 1), text.charCodeAt(index + 2)];
-            if (codes.some((code) => code > 255)) throw new DOMException("Caractere fora de Latin1.", "InvalidCharacterError");
-            const [a, b = NaN, c = NaN] = codes;
-            const bits = a << 16 | (b || 0) << 8 | (c || 0);
-            output += BASE64[bits >> 18 & 63] + BASE64[bits >> 12 & 63] + (Number.isNaN(b) ? "=" : BASE64[bits >> 6 & 63]) + (Number.isNaN(c) ? "=" : BASE64[bits & 63]);
-        }
+        const output = native.btoa(String(value));
+        if (output == null) throw new DOMException("Caractere fora de Latin1.", "InvalidCharacterError");
         return output;
     }
     function atob(value) {
-        const text = String(value).replace(/[\s=]/g, "");
-        if (/[^A-Za-z0-9+/]/.test(text)) throw new DOMException("Base64 inválido.", "InvalidCharacterError");
-        let output = "";
-        let bits = 0, count = 0;
-        for (const ch of text) {
-            bits = bits << 6 | BASE64.indexOf(ch);
-            count += 6;
-            if (count >= 8) {
-                count -= 8;
-                output += String.fromCharCode(bits >> count & 255);
-            }
-        }
+        const output = native.atob(String(value));
+        if (output == null) throw new DOMException("Base64 inválido.", "InvalidCharacterError");
         return output;
     }
 
@@ -2261,7 +2317,7 @@
         consoleMethods[name] = () => {};
     }
     consoleMethods.warn = () => {};
-    consoleMethods.error = (...parts) => native.effect("error", parts.map((part) => part instanceof Error ? `${part}` : typeof part === "string" ? part : (() => { try { return JSON.stringify(part); } catch (_) { return String(part); } })()).join(" ").slice(0, 2000));
+    consoleMethods.error = (...parts) => native.effect("error", parts.map((part) => part instanceof Error ? (part.stack ? `${part}\n${part.stack}` : `${part}`) : typeof part === "string" ? part : (() => { try { return JSON.stringify(part); } catch (_) { return String(part); } })()).join(" ").slice(0, 2000));
 
     class AbortSignal extends EventTarget {
         constructor() { super(); this.aborted = false; this.reason = undefined; }

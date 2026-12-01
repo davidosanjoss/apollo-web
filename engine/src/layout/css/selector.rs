@@ -82,6 +82,8 @@ struct Compound {
     classes: Vec<String>,
     attributes: Vec<Attribute>,
     first_child_count: usize,
+    /// `:not()` arguments: the element must match none of them.
+    negations: Vec<Compound>,
 }
 
 /// `[name]`, `[name=value]` and the prefix, suffix, substring, word and
@@ -247,15 +249,9 @@ impl Selector {
     pub(super) fn specificity(&self) -> (usize, usize, usize) {
         std::iter::once(&self.first)
             .chain(self.rest.iter().map(|(_, compound)| compound))
-            .fold((0, 0, 0), |(ids, classes, tags), compound| {
-                (
-                    ids + compound.ids.len(),
-                    classes
-                        + compound.classes.len()
-                        + compound.attributes.len()
-                        + compound.first_child_count,
-                    tags + usize::from(compound.tag.is_some()),
-                )
+            .fold((0, 0, 0), |total, compound| {
+                let (ids, classes, tags) = compound.specificity();
+                (total.0 + ids, total.1 + classes, total.2 + tags)
             })
     }
 
@@ -356,6 +352,20 @@ impl Compound {
                 remaining = rest;
                 continue;
             }
+            if prefix == ':'
+                && let Some(arguments) = remaining[1..]
+                    .get(..4)
+                    .filter(|head| head.eq_ignore_ascii_case("not("))
+                    .map(|_| &remaining[5..])
+            {
+                let (negations, rest) = Self::negations(arguments)?;
+                if compound.negations.len() + negations.len() > MAX_COMPONENTS {
+                    return None;
+                }
+                compound.negations.extend(negations);
+                remaining = rest;
+                continue;
+            }
             let (name, rest) = identifier(&remaining[1..])?;
             match prefix {
                 '.' => compound.classes.push(name.to_owned()),
@@ -368,8 +378,46 @@ impl Compound {
         (source.len() != remaining.len()).then_some((compound, remaining))
     }
 
+    /// The comma-separated compounds of a `:not(...)`, up to its `)`.
+    /// Nested `:not` and combinators inside are not accepted.
+    fn negations(mut source: &str) -> Option<(Vec<Self>, &str)> {
+        let mut output = Vec::new();
+        loop {
+            let (compound, rest) = Self::parse(source.trim_start())?;
+            if !compound.negations.is_empty() {
+                return None;
+            }
+            output.push(compound);
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix(',') {
+                source = rest;
+            } else {
+                return Some((output, rest.strip_prefix(')')?));
+            }
+        }
+    }
+
+    /// `:not()` counts as its most specific argument.
+    fn specificity(&self) -> (usize, usize, usize) {
+        let own = (
+            self.ids.len(),
+            self.classes.len() + self.attributes.len() + self.first_child_count,
+            usize::from(self.tag.is_some()),
+        );
+        let negated = self
+            .negations
+            .iter()
+            .map(Self::specificity)
+            .max()
+            .unwrap_or_default();
+        (own.0 + negated.0, own.1 + negated.1, own.2 + negated.2)
+    }
+
     fn matches(&self, element: Element<'_>) -> bool {
-        (self.first_child_count == 0 || element.first_child)
+        self.negations
+            .iter()
+            .all(|negation| !negation.matches(element))
+            && (self.first_child_count == 0 || element.first_child)
             && self.tag.as_deref().is_none_or(|tag| tag == element.name)
             && self
                 .ids

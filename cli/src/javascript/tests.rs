@@ -491,3 +491,129 @@ fn promise_polyfills_that_use_queue_microtask_do_not_loop() {
     assert_eq!(session.take_effects().errors, Vec::<String>::new());
     assert_eq!(render_text(&nodes), "ok");
 }
+
+#[test]
+fn crypto_uses_system_entropy_and_real_digests() {
+    let (nodes, session) = start(
+        r#"
+        <p id=result></p>
+        <script>
+            const out = document.getElementById("result");
+            const a = crypto.getRandomValues(new Uint8Array(32));
+            const b = crypto.getRandomValues(new Uint32Array(8));
+            const uuid = crypto.randomUUID();
+            const distinct = a.some((byte) => byte !== 0) && b.some((word) => word !== 0);
+            const shape = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid);
+            const hex = (buffer) => Array.from(new Uint8Array(buffer), (byte) => byte.toString(16).padStart(2, "0")).join("");
+            Promise.all([
+                crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc")),
+                crypto.subtle.digest({ name: "SHA-512" }, new TextEncoder().encode("abc").buffer),
+                crypto.subtle.digest("SHA-1", new Uint8Array(1)).catch((error) => error.name),
+            ]).then(([sha256, sha512, sha1]) => {
+                out.textContent = [distinct, shape, hex(sha256), hex(sha512).slice(0, 32), sha1].join(" ");
+            });
+        </script>
+    "#,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        render_text(&nodes),
+        "true true ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad \
+         ddaf35a193617abacc417349ae204131 NotSupportedError"
+    );
+}
+
+#[test]
+fn not_pseudo_class_excludes_matching_compounds() {
+    let (nodes, session) = start(
+        r#"
+        <div itemprop=image><meta itemprop=datePublished content=a></div>
+        <div itemprop=other><meta itemprop=datePublished content=b></div>
+        <p class="x y">1</p><p class=x>2</p><p>3</p>
+        <span id=result></span>
+        <script>
+            const meta = document.querySelectorAll(':not([itemprop="image"]):not([itemprop="video"]) > meta[itemprop="datePublished"]');
+            const plain = document.querySelectorAll("p:not(.y, #nothing)");
+            document.getElementById("result").textContent =
+                [...meta].map((m) => m.getAttribute("content")).join("") + [...plain].map((p) => p.textContent).join("");
+        </script>
+    "#,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        render_text(&nodes).ends_with("b23"),
+        "{}",
+        render_text(&nodes)
+    );
+}
+
+#[test]
+fn frames_act_as_cross_origin_frames_that_never_load() {
+    let (mut nodes, session) = start(
+        r#"
+        <span id=result></span>
+        <script>
+            const frame = document.createElement("iframe");
+            frame.src = "https://login.example/check";
+            const out = document.getElementById("result");
+            out.textContent = String(frame.contentWindow);
+            frame.onload = () => {
+                frame.contentWindow.postMessage({ ping: 1 }, "*");
+                out.textContent += " " + (frame.contentWindow.parent === window) + " " + frame.contentDocument;
+            };
+            document.body.appendChild(frame);
+        </script>
+    "#,
+    );
+    session.take_effects();
+    session
+        .run_due_timers(&mut nodes, Instant::now() + Duration::from_millis(50))
+        .unwrap();
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(render_text(&nodes), "null true null");
+}
+
+#[test]
+fn unbound_event_target_methods_act_on_the_window() {
+    let (nodes, session) = start(
+        r#"
+        <span id=result></span>
+        <script>
+            const add = window.addEventListener;
+            const dispatch = window.dispatchEvent;
+            add("ping", () => { document.getElementById("result").textContent = "recebido"; });
+            dispatch(new Event("ping"));
+        </script>
+    "#,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(render_text(&nodes), "recebido");
+}
+
+#[test]
+fn base64_round_trips_latin1_and_refuses_wider_text() {
+    let (nodes, session) = start(
+        r#"
+        <span id=result></span>
+        <script>
+            const big = "éa".repeat(200000);
+            let wide = "ok";
+            try { btoa("€"); } catch (error) { wide = error.name; }
+            let bad = "ok";
+            try { atob("abcde"); } catch (error) { bad = error.name; }
+            document.getElementById("result").textContent =
+                [btoa("Olá"), atob(" T2zh "), atob(btoa(big)) === big, wide, bad].join(" ");
+        </script>
+    "#,
+    );
+    let errors = session.take_effects().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        render_text(&nodes),
+        "T2zh Olá true InvalidCharacterError InvalidCharacterError"
+    );
+}

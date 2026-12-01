@@ -38,6 +38,8 @@ const MAX_REQUESTS: u32 = 2048;
 const MAX_PENDING: usize = 128;
 const MAX_REQUEST_BODY: usize = 1024 * 1024;
 const MAX_ERRORS: usize = 64;
+/// Property that tags a rejected promise with its entry in `rejections`.
+const REJECTION_KEY: &str = "\u{0}apolloRejection";
 const MAX_COOKIE_WRITES: usize = 256;
 const MAX_STORAGE_WRITES: usize = 4096;
 pub const USER_AGENT: &str =
@@ -164,6 +166,11 @@ struct Shared {
     layouts_left: Cell<u32>,
     page_height: Cell<i32>,
     started: Instant,
+    /// Rejections with no handler yet, by the id tagged on the promise. A
+    /// handler attached later in the same task removes the entry; what is
+    /// left when the task's jobs finish is reported, as browsers do.
+    rejections: RefCell<std::collections::HashMap<u32, String>>,
+    next_rejection: Cell<u32>,
 }
 
 impl Shared {
@@ -303,6 +310,80 @@ fn url_parts(input: &str, base: Option<&str>) -> Option<Vec<String>> {
     ])
 }
 
+/// `btoa`: Latin-1 text to base64. Characters past U+00FF are refused.
+fn btoa(text: &str) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let bytes = text
+        .chars()
+        .map(|ch| u8::try_from(u32::from(ch)).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    Some(STANDARD.encode(bytes))
+}
+
+/// `atob` with the forgiving base64 of the HTML standard: whitespace and
+/// padding are optional; the result is Latin-1 text.
+fn atob(text: &str) -> Option<String> {
+    use base64::{
+        Engine, alphabet,
+        engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+    };
+    let compact: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\x0c' | '\r'))
+        .collect();
+    if compact.len() % 4 == 1 {
+        return None;
+    }
+    let forgiving = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let bytes = forgiving.decode(compact).ok()?;
+    Some(bytes.into_iter().map(char::from).collect())
+}
+
+/// Bytes from the operating system for `crypto.getRandomValues`, as hex.
+/// Pages use them for login nonces and PKCE verifiers, so `Math.random`
+/// would not do.
+fn random_hex(count: u32) -> rquickjs::Result<String> {
+    let mut bytes = vec![0u8; count.min(65_536) as usize];
+    getrandom::getrandom(&mut bytes).map_err(|_| rquickjs::Error::Unknown)?;
+    Ok(hex_encode(&bytes))
+}
+
+/// `crypto.subtle.digest` for SHA-256, SHA-384 and SHA-512, over hex
+/// input. SHA-1 is left out rather than hand-written.
+fn digest_hex(algorithm: &str, hex: &str) -> Option<String> {
+    use sha2::Digest;
+    if hex.len() > 2 * 16 * 1024 * 1024 || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).ok())
+        .collect::<Option<_>>()?;
+    let output = match algorithm.to_ascii_uppercase().replace('_', "-").as_str() {
+        "SHA-256" => sha2::Sha256::digest(&bytes).to_vec(),
+        "SHA-384" => sha2::Sha384::digest(&bytes).to_vec(),
+        "SHA-512" => sha2::Sha512::digest(&bytes).to_vec(),
+        _ => return None,
+    };
+    Some(hex_encode(&output))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(
+        String::with_capacity(bytes.len() * 2),
+        |mut output, byte| {
+            let _ = write!(output, "{byte:02x}");
+            output
+        },
+    )
+}
+
 fn install_natives<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<Object<'js>> {
     let native = Object::new(ctx.clone())?;
     macro_rules! native {
@@ -426,6 +507,12 @@ fn install_natives<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result
         url_parts(&input, base.as_deref())
     });
     native!("now", |s| s.started.elapsed().as_secs_f64() * 1000.0);
+    native!("random", |_s, count: u32| random_hex(count));
+    native!("btoa", |_s, text: String| btoa(&text));
+    native!("atob", |_s, text: String| atob(&text));
+    native!("digest", |_s, algorithm: String, hex: String| digest_hex(
+        &algorithm, &hex
+    ));
     native!("effect", |s, kind: String, value: String| s
         .effect(&kind, value));
     native!("request", |s, json: String| s.request(&json));
@@ -461,6 +548,8 @@ impl DocumentScripts {
             layouts_left: Cell::new(LAYOUTS_PER_TASK),
             page_height: Cell::new(0),
             started: Instant::now(),
+            rejections: RefCell::default(),
+            next_rejection: Cell::new(1),
         });
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
         runtime.set_memory_limit(HEAP_LIMIT);
@@ -470,8 +559,17 @@ impl DocumentScripts {
         let context = Context::full(&runtime).map_err(|error| error.to_string())?;
         let tracker = Rc::downgrade(&shared);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
-            move |_, _, reason: Value<'_>, handled| {
+            move |_, promise: Value<'_>, reason: Value<'_>, handled| {
+                let Some(shared) = tracker.upgrade() else {
+                    return;
+                };
+                let Some(promise) = promise.as_object() else {
+                    return;
+                };
                 if handled {
+                    if let Ok(id) = promise.get::<_, u32>(REJECTION_KEY) {
+                        shared.rejections.borrow_mut().remove(&id);
+                    }
                     return;
                 }
                 let message = reason
@@ -479,8 +577,25 @@ impl DocumentScripts {
                     .and_then(|object| object.get::<_, String>("message").ok())
                     .or_else(|| reason.as_string().and_then(|text| text.to_string().ok()))
                     .unwrap_or_else(|| "rejeição sem tratamento".into());
-                if let Some(shared) = tracker.upgrade() {
-                    shared.effect("error", format!("Promise rejeitada: {message}"));
+                let stack = reason
+                    .as_object()
+                    .and_then(|object| object.get::<_, String>("stack").ok())
+                    .filter(|stack| !stack.is_empty());
+                let message = match stack {
+                    Some(stack) => format!(
+                        "{message}\n{}",
+                        stack.chars().take(1500).collect::<String>()
+                    ),
+                    None => message,
+                };
+                let mut rejections = shared.rejections.borrow_mut();
+                if rejections.len() >= MAX_ERRORS {
+                    return;
+                }
+                let id = shared.next_rejection.get();
+                shared.next_rejection.set(id.wrapping_add(1).max(1));
+                if promise.set(REJECTION_KEY, id).is_ok() {
+                    rejections.insert(id, message);
                 }
             },
         )));
@@ -654,8 +769,19 @@ impl DocumentScripts {
                 }
             });
             if done {
-                return;
+                break;
             }
+        }
+        let pending: Vec<String> = self
+            .shared
+            .rejections
+            .borrow_mut()
+            .drain()
+            .map(|(_, message)| message)
+            .collect();
+        for message in pending {
+            self.shared
+                .effect("error", format!("Promise rejeitada: {message}"));
         }
     }
 
