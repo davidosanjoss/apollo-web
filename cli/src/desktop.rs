@@ -434,6 +434,7 @@ impl Browser {
                 protect: true,
                 blocked: network::Blocked::default(),
                 sockets: network::sockets::Hub::default(),
+                fetches: Fetches::default(),
             }),
         }
     }
@@ -576,6 +577,7 @@ impl Browser {
                     remote.pending_input = None;
                     remote.pending_click = None;
                     remote.sockets.close_all();
+                    remote.fetches = Fetches::default();
                 }
                 remote.url = result.url;
                 remote.html = Some(result.html);
@@ -624,6 +626,16 @@ impl Browser {
                     remote.url = url;
                 }
                 let target = result.follow.or(effects.navigate);
+                if effects.submit.is_none()
+                    && target.is_none()
+                    && remote.scripting
+                    && !effects.requests.is_empty()
+                {
+                    let requests = std::mem::take(&mut effects.requests);
+                    remote
+                        .fetches
+                        .start(&remote.session, &remote.url, requests, remote.protect);
+                }
                 if let Some(submission) = effects.submit {
                     match remote.session.mode().redirect(&remote.url, &submission.url) {
                         Ok(url) => {
@@ -648,10 +660,6 @@ impl Browser {
                     } else if delta > 0 {
                         self.forward_at(width);
                     }
-                } else if !effects.requests.is_empty()
-                    && let (Some(html), Some(live)) = (remote.html.clone(), remote.live.clone())
-                {
-                    remote.requests_job(html, live, effects.requests);
                 } else if let Some(pending) = remote.pending_input.take()
                     && remote.scripting
                     && let (Some(html), Some(live)) = (remote.html.clone(), remote.live.clone())
@@ -886,7 +894,7 @@ impl Browser {
         if remote.job.is_some() {
             return None;
         }
-        if remote.sockets.pending() {
+        if remote.sockets.pending() || remote.fetches.pending() {
             return Some(0);
         }
         let due = remote.timer_due?;
@@ -904,7 +912,22 @@ impl Browser {
         if remote.job.is_some() {
             return false;
         }
-        // WebSocket events go first; timers wait for the next round.
+        // Responses go first, then WebSocket events; timers wait.
+        if remote.fetches.pending()
+            && let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone())
+        {
+            let (responses, blocked) = remote.fetches.take();
+            remote.blocked.merge(blocked);
+            remote.width = width;
+            remote.start_job(
+                Action::Script,
+                remote.url.clone(),
+                Some(input),
+                Some(live),
+                Update::Network(responses),
+            );
+            return true;
+        }
         if remote.sockets.pending()
             && let (Some(input), Some(live)) = (remote.html.clone(), remote.live.clone())
         {
@@ -1219,6 +1242,58 @@ struct PendingInput {
     enter: bool,
 }
 
+/// Requests a page's scripts made, each on its own thread. A response waits
+/// in the queue until the page's next task, so one slow request never holds
+/// back the others.
+#[derive(Default)]
+struct Fetches {
+    queue: std::sync::Arc<std::sync::Mutex<Vec<crate::javascript::NetResponse>>>,
+    blocked: std::sync::Arc<std::sync::Mutex<network::Blocked>>,
+}
+
+impl Fetches {
+    fn start(
+        &self,
+        session: &std::sync::Arc<network::Session>,
+        origin: &reqwest::Url,
+        requests: Vec<crate::javascript::NetRequest>,
+        protect: bool,
+    ) {
+        for request in requests {
+            let (queue, blocked) = (self.queue.clone(), self.blocked.clone());
+            let (session, origin) = (session.clone(), origin.clone());
+            std::thread::spawn(move || {
+                let mut count = network::Blocked::default();
+                let response = session.script_request(&origin, &request, protect, &mut count);
+                if let Ok(mut queue) = queue.lock() {
+                    queue.push(response);
+                }
+                if let Ok(mut blocked) = blocked.lock() {
+                    blocked.merge(count);
+                }
+            });
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.queue.lock().is_ok_and(|queue| !queue.is_empty())
+    }
+
+    fn take(&self) -> (Vec<crate::javascript::NetResponse>, network::Blocked) {
+        let responses = self
+            .queue
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        let blocked = self
+            .blocked
+            .lock()
+            .map(|mut blocked| std::mem::take(&mut *blocked))
+            .unwrap_or_default();
+        (responses, blocked)
+    }
+}
+
 struct Remote {
     url: reqwest::Url,
     renderer: std::sync::Arc<Renderer>,
@@ -1249,6 +1324,8 @@ struct Remote {
     blocked: network::Blocked,
     /// The page's WebSockets, closed when it goes away.
     sockets: network::sockets::Hub,
+    /// Script requests in flight and their responses; replaced on navigation.
+    fetches: Fetches,
 }
 
 #[derive(Clone, Copy)]
@@ -1305,11 +1382,6 @@ impl Rendered {
     }
 }
 
-/// Rounds of script requests carried out before a frame is shown, so a page
-/// that loads its content with `fetch` appears complete.
-const NETWORK_ROUNDS: usize = 6;
-const NETWORK_WAIT: Duration = Duration::from_secs(6);
-
 impl Remote {
     fn start(
         &mut self,
@@ -1317,19 +1389,11 @@ impl Remote {
         url: reqwest::Url,
         html: Option<std::sync::Arc<RenderInput>>,
     ) {
-        self.spawn_job(action, url, None, html, None, Update::Layout, Vec::new());
+        self.spawn_job(action, url, None, html, None, Update::Layout);
     }
 
     fn start_post(&mut self, action: Action, url: reqwest::Url, post: network::Post) {
-        self.spawn_job(
-            action,
-            url,
-            Some(post),
-            None,
-            None,
-            Update::Layout,
-            Vec::new(),
-        );
+        self.spawn_job(action, url, Some(post), None, None, Update::Layout);
     }
 
     fn start_job(
@@ -1340,29 +1404,9 @@ impl Remote {
         live: Option<LiveSession>,
         update: Update,
     ) {
-        self.spawn_job(action, url, None, html, live, update, Vec::new());
+        self.spawn_job(action, url, None, html, live, update);
     }
 
-    /// Carries out requests scripts made in the last task, then delivers
-    /// the responses.
-    fn requests_job(
-        &mut self,
-        html: std::sync::Arc<RenderInput>,
-        live: LiveSession,
-        requests: Vec<crate::javascript::NetRequest>,
-    ) {
-        self.spawn_job(
-            Action::Script,
-            self.url.clone(),
-            None,
-            Some(html),
-            Some(live),
-            Update::Layout,
-            requests,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn spawn_job(
         &mut self,
         action: Action,
@@ -1371,7 +1415,6 @@ impl Remote {
         html: Option<std::sync::Arc<RenderInput>>,
         live: Option<LiveSession>,
         update: Update,
-        requests: Vec<crate::javascript::NetRequest>,
     ) {
         let renderer = self.renderer.clone();
         let session = self.session.clone();
@@ -1412,16 +1455,8 @@ impl Remote {
                         (url, std::sync::Arc::new(input), scripting)
                     }
                 };
-                let mut script_blocked = network::Blocked::default();
+                let script_blocked = network::Blocked::default();
                 let (live, mut frame) = if let Some(live) = live {
-                    let update = if requests.is_empty() {
-                        update
-                    } else {
-                        let (responses, count) =
-                            subresources::script_requests(&session, &url, requests, protect);
-                        script_blocked.merge(count);
-                        Update::Network(responses)
-                    };
                     let frame = live.draw(width, height, update)?;
                     (Some(live), frame)
                 } else if scripting {
@@ -1444,43 +1479,13 @@ impl Remote {
                     (None, frame)
                 };
                 let mut effects = std::mem::take(&mut frame.effects);
-                let started = Instant::now();
-                if let Some(live) = &live {
-                    for _ in 0..NETWORK_ROUNDS {
-                        session.store_script_data(&url, &effects.cookies, &effects.storage);
-                        effects.cookies.clear();
-                        effects.storage.clear();
-                        if effects.requests.is_empty()
-                            || started.elapsed() >= NETWORK_WAIT
-                            || effects.navigate.is_some()
-                            || effects.submit.is_some()
-                            || frame.follow.is_some()
-                        {
-                            break;
-                        }
-                        let requests = std::mem::take(&mut effects.requests);
-                        let (responses, count) =
-                            subresources::script_requests(&session, &url, requests, protect);
-                        script_blocked.merge(count);
-                        let next = live.draw(width, height, Update::Network(responses))?;
-                        frame.page = next.page.or(frame.page.take());
-                        frame.failed = next.failed;
-                        frame.timer_ms = next.timer_ms;
-                        frame.follow = next.follow.or(frame.follow.take());
-                        let more = next.effects;
-                        effects.requests = more.requests;
-                        effects.navigate = more.navigate.or(effects.navigate);
-                        effects.submit = more.submit.or(effects.submit);
-                        effects.url = more.url.or(effects.url);
-                        effects.history = more.history.or(effects.history);
-                        effects.scroll = more.scroll.or(effects.scroll);
-                        effects.cookies = more.cookies;
-                        effects.storage = more.storage;
-                        effects.errors.extend(more.errors);
-                        effects.sockets.extend(more.sockets);
-                        effects.focus = more.focus.or(effects.focus);
-                    }
+                // Requests the scripts made go out after this frame, on
+                // their own; the page shows without waiting for them.
+                // Cookies and storage scripts wrote are saved first.
+                if live.is_some() {
                     session.store_script_data(&url, &effects.cookies, &effects.storage);
+                    effects.cookies.clear();
+                    effects.storage.clear();
                 }
                 Ok(Rendered {
                     blocked,

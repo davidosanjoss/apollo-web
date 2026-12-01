@@ -9,10 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     io::{Cursor, Read},
-    sync::{
-        Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -194,38 +191,6 @@ pub fn fetch(
     results.sort_unstable_by_key(|(index, _)| *index);
     let fetched = results.into_iter().map(|(_, item)| item).collect();
     (fetched, blocked)
-}
-
-/// Carries out requests from a page's scripts, a few at a time.
-pub fn script_requests(
-    session: &crate::network::Session,
-    origin: &Url,
-    requests: Vec<crate::javascript::NetRequest>,
-    protect: bool,
-) -> (Vec<crate::javascript::NetResponse>, Blocked) {
-    let next = AtomicUsize::new(0);
-    let results = Mutex::new((Vec::new(), Blocked::default()));
-    std::thread::scope(|scope| {
-        for _ in 0..WORKERS.min(requests.len()) {
-            scope.spawn(|| {
-                let mut blocked = Blocked::default();
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(request) = requests.get(index) else {
-                        break;
-                    };
-                    let response = session.script_request(origin, request, protect, &mut blocked);
-                    if let Ok(mut results) = results.lock() {
-                        results.0.push(response);
-                    }
-                }
-                if let Ok(mut results) = results.lock() {
-                    results.1.merge(blocked);
-                }
-            });
-        }
-    });
-    results.into_inner().unwrap_or_default()
 }
 
 pub fn fetch_module_graph(
