@@ -438,6 +438,40 @@ struct Source {
 }
 
 impl Stylesheet {
+    /// The stylesheet for a document, reused while its CSS, the cosmetic
+    /// filters, the width and the scripting mode stay the same: scripts
+    /// change the tree far more often than its styles, and parsing a large
+    /// site's CSS costs more than laying the page out.
+    pub(super) fn cached(
+        nodes: &[Node],
+        external: &HashMap<String, String>,
+        hidden: &[String],
+        viewport: i32,
+        scripting: bool,
+    ) -> std::rc::Rc<Self> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(u64, std::rc::Rc<Stylesheet>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let mut texts = Vec::new();
+        collect(nodes, external, viewport, scripting, &mut texts);
+        let mut hasher = DefaultHasher::new();
+        (&texts, hidden, viewport, scripting).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(sheet) = LAST.with_borrow(|last| {
+            last.as_ref()
+                .filter(|(last, _)| *last == key)
+                .map(|(_, sheet)| sheet.clone())
+        }) {
+            return sheet;
+        }
+        let sheet = std::rc::Rc::new(Self::from_texts(&texts, hidden, viewport, scripting));
+        LAST.with_borrow_mut(|last| *last = Some((key, sheet.clone())));
+        sheet
+    }
+
+    #[cfg(test)]
     pub(super) fn from_document(
         nodes: &[Node],
         external: &HashMap<String, String>,
@@ -445,10 +479,19 @@ impl Stylesheet {
         viewport: i32,
         scripting: bool,
     ) -> Self {
+        let mut texts = Vec::new();
+        collect(nodes, external, viewport, scripting, &mut texts);
+        Self::from_texts(&texts, hidden, viewport, scripting)
+    }
+
+    fn from_texts(texts: &[&str], hidden: &[String], viewport: i32, scripting: bool) -> Self {
         let mut source = Source::default();
-        collect(nodes, external, viewport, scripting, &mut source);
+        for css in texts {
+            source.add(css, viewport);
+        }
         let mut sheet = Self {
             viewport,
+            keep_fixed: scripting,
             ..Self::default()
         };
         for (selectors, body) in &source.rules {
@@ -556,11 +599,12 @@ impl Stylesheet {
         }
         candidates.sort_unstable();
         candidates.dedup();
+        let filter = selector::AncestorFilter::of(ancestors);
         for rule in candidates
             .into_iter()
             .map(|index| &self.rules[index as usize])
         {
-            if rule.selector.matches(element, ancestors) {
+            if rule.selector.may_match(&filter) && rule.selector.matches(element, ancestors) {
                 for property in rule.declarations.iter() {
                     property.apply(&mut style);
                 }
@@ -577,7 +621,7 @@ impl Stylesheet {
             || self
                 .hidden
                 .iter()
-                .any(|selector| selector.matches(element, ancestors))
+                .any(|selector| selector.may_match(&filter) && selector.matches(element, ancestors))
         {
             style.display = Display::None;
         }
@@ -587,12 +631,12 @@ impl Stylesheet {
 
 /// Stylesheets in document order. With scripting, `<noscript>` content is
 /// inert, as in browsers: pages put `body { opacity: 0 }` there.
-fn collect(
-    nodes: &[Node],
-    external: &HashMap<String, String>,
+fn collect<'a>(
+    nodes: &'a [Node],
+    external: &'a HashMap<String, String>,
     viewport: i32,
     scripting: bool,
-    source: &mut Source,
+    source: &mut Vec<&'a str>,
 ) {
     for node in nodes {
         if let Node::Element {
@@ -605,13 +649,13 @@ fn collect(
                 "style" if media_matches(attr(attrs, "media").unwrap_or("all"), viewport) => {
                     for child in children {
                         if let Node::Text(css) = child {
-                            source.add(css, viewport);
+                            source.push(css);
                         }
                     }
                 }
                 "link" if super::assets::stylesheet(attrs) => {
                     if let Some(css) = attr(attrs, "href").and_then(|href| external.get(href)) {
-                        source.add(css, viewport);
+                        source.push(css);
                     }
                 }
                 "template" | "script" | "style" => {}
@@ -1731,6 +1775,35 @@ mod tests {
         );
         assert_eq!(width("calc(50% * 2)", 800), None);
         assert_eq!(width("calc(50% -)", 800), None);
+    }
+
+    #[test]
+    fn ancestor_filter_skips_only_selectors_that_cannot_match() {
+        let css = ".menu .item b { color: red } nav b { color: blue } .x + b { color: green }";
+        let sheet = sheet(css, 800);
+        let attrs = |class: &str| vec![("class".to_owned(), class.to_owned())];
+        let (menu, item, plain) = (attrs("menu"), attrs("item"), attrs("other"));
+        let element = |name, attrs| Element {
+            name,
+            attrs,
+            first_child: false,
+            before: Before::Unknown,
+        };
+        let b = element("b", &[]);
+        let red = sheet.style(
+            b,
+            &[element("div", &menu), element("span", &item)],
+            Style::default(),
+        );
+        assert_eq!(red.color, Color(255, 0, 0));
+        let none = sheet.style(
+            b,
+            &[element("div", &plain), element("span", &item)],
+            Style::default(),
+        );
+        assert_eq!(none.color, Style::default().color);
+        let blue = sheet.style(b, &[element("nav", &plain)], Style::default());
+        assert_eq!(blue.color, Color(0, 0, 255));
     }
 
     #[test]

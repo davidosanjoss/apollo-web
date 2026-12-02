@@ -327,14 +327,13 @@ pub fn layout_with_assets(
     width: i32,
     measure: impl FnMut(&str, u16, Face) -> i32,
 ) -> Page {
-    let mut sheet = Stylesheet::from_document(
+    let sheet = Stylesheet::cached(
         nodes,
         &assets.styles,
         &assets.hidden,
         width.clamp(1, 8192),
         assets.scripting,
     );
-    sheet.keep_fixed = assets.scripting;
     let viewport_height = if assets.viewport_height > 0 {
         assets.viewport_height.min(8192)
     } else {

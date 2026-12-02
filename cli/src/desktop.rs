@@ -1513,14 +1513,25 @@ impl Remote {
 
 /// Text measurement for a long-lived renderer: one font context for the
 /// whole process, shared by every layout of its document.
-pub(crate) struct WorkerFonts(Fonts<'static>);
+pub(crate) struct WorkerFonts {
+    fonts: Fonts<'static>,
+    /// Word widths measured in earlier layouts of the document: scripts
+    /// change a few nodes at a time, and most words are measured again.
+    widths: HashMap<(String, u16, Face), i32>,
+}
+
+/// Measured words kept per document before the cache starts over.
+const MAX_CACHED_WIDTHS: usize = 200_000;
 
 impl WorkerFonts {
     pub(crate) fn new() -> Result<Self, String> {
         let ttf: &'static Sdl2TtfContext = Box::leak(Box::new(
             sdl2::ttf::init().map_err(|error| error.to_string())?,
         ));
-        Ok(Self(Fonts::new(ttf, FontPaths::sandbox())))
+        Ok(Self {
+            fonts: Fonts::new(ttf, FontPaths::sandbox()),
+            widths: HashMap::new(),
+        })
     }
 
     pub(crate) fn layout(
@@ -1529,7 +1540,31 @@ impl WorkerFonts {
         assets: Assets,
         width: i32,
     ) -> Result<Page, String> {
-        layout_with_fonts(nodes, assets, &mut self.0, width)
+        if self.widths.len() > MAX_CACHED_WIDTHS {
+            self.widths.clear();
+        }
+        let (fonts, widths) = (&mut self.fonts, &mut self.widths);
+        let mut error = None;
+        let page = layout_with_assets(nodes, assets, width, |word, size, face| {
+            if let Some(width) = widths.get(&(word.to_owned(), size, face)) {
+                return *width;
+            }
+            match fonts.styled(size, face).and_then(|font| {
+                font.size_of(word)
+                    .map(|(width, _)| width as i32)
+                    .map_err(|error| error.to_string())
+            }) {
+                Ok(width) => {
+                    widths.insert((word.to_owned(), size, face), width);
+                    width
+                }
+                Err(cause) => {
+                    error = Some(cause);
+                    0
+                }
+            }
+        });
+        error.map_or(Ok(page), Err)
     }
 }
 

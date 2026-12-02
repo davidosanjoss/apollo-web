@@ -56,6 +56,54 @@ impl<'a> Element<'a> {
 pub(in crate::layout) struct Selector {
     first: Compound,
     rest: Vec<(Combinator, Compound)>,
+    /// Tags, ids and classes ancestors must have, as bits of an
+    /// [`AncestorFilter`]; empty when siblings are involved.
+    ancestors: AncestorFilter,
+}
+
+/// A Bloom filter of the tags, ids and classes of an element's ancestors.
+/// A selector whose required ancestor parts are missing from it cannot
+/// match, which skips walking the ancestor chain for most rules.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(in crate::layout) struct AncestorFilter([u64; 4]);
+
+impl AncestorFilter {
+    fn add(&mut self, kind: u8, token: &str) {
+        // FNV-1a: tokens are short and this runs for every ancestor.
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in std::iter::once(kind).chain(token.bytes()) {
+            hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+        }
+        let bit = (hash % 256) as usize;
+        self.0[bit / 64] |= 1 << (bit % 64);
+    }
+
+    /// The filter of a chain of ancestors.
+    pub(in crate::layout) fn of(ancestors: &[Element<'_>]) -> Self {
+        let mut filter = Self::default();
+        for element in ancestors {
+            filter.add(b't', element.name);
+            for (name, value) in element.attrs {
+                match name.as_str() {
+                    "id" => filter.add(b'#', value),
+                    "class" => {
+                        for class in value.split(html_space).filter(|class| !class.is_empty()) {
+                            filter.add(b'.', class);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        filter
+    }
+
+    fn contains(&self, required: &Self) -> bool {
+        self.0
+            .iter()
+            .zip(required.0)
+            .all(|(have, need)| have & need == need)
+    }
 }
 
 pub(super) enum Key<'a> {
@@ -226,7 +274,37 @@ impl Selector {
             rest.push((combinator, compound));
             source = next;
         }
-        Some(Self { first, rest })
+        let mut ancestors = AncestorFilter::default();
+        let siblings = rest.iter().any(|(combinator, _)| {
+            matches!(combinator, Combinator::Adjacent | Combinator::Sibling)
+        });
+        if !siblings && !rest.is_empty() {
+            // Every compound left of the target must match some ancestor.
+            for compound in
+                std::iter::once(&first).chain(rest[..rest.len() - 1].iter().map(|(_, c)| c))
+            {
+                if let Some(tag) = &compound.tag {
+                    ancestors.add(b't', tag);
+                }
+                for id in &compound.ids {
+                    ancestors.add(b'#', id);
+                }
+                for class in &compound.classes {
+                    ancestors.add(b'.', class);
+                }
+            }
+        }
+        Some(Self {
+            first,
+            rest,
+            ancestors,
+        })
+    }
+
+    /// Whether the ancestors may hold what this selector needs above the
+    /// element. False means it cannot match.
+    pub(in crate::layout) fn may_match(&self, ancestors: &AncestorFilter) -> bool {
+        ancestors.contains(&self.ancestors)
     }
 
     /// The most selective part of the rightmost compound, used to index rules.
